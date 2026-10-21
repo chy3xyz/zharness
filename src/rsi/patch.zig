@@ -79,6 +79,72 @@ pub const Patch = union(enum) {
     }
 };
 
+pub const Overlay = struct {
+    prompt_suffix: []const u8,
+    /// Points at the winning tool_order names. Empty when no tool_order is active.
+    /// Caller does not free the inner slices; they belong to the Patch values.
+    tool_order: []const []const u8,
+};
+
+const Fold = struct {
+    retry: ?RetryPolicy = null,
+    checklist: ?[]const []const u8 = null,
+    instruction: ?[]const u8 = null,
+    tools: []const []const u8 = &.{},
+
+    fn apply(self: *Fold, patch: Patch) void {
+        switch (patch) {
+            .retry_policy => |policy| self.retry = policy,
+            .prepend_checklist => |steps| self.checklist = steps,
+            .append_instruction => |text| self.instruction = text,
+            .tool_order => |names| self.tools = names,
+        }
+    }
+};
+
+/// Renders `stack`, then `delta` when non-null. A later patch of the same kind
+/// replaces the earlier one. `tool_order` is not written into the suffix.
+pub fn renderOverlay(
+    alloc: std.mem.Allocator,
+    stack: []const Patch,
+    delta: ?*const Patch,
+) !Overlay {
+    var fold: Fold = .{};
+    for (stack) |patch| fold.apply(patch);
+    if (delta) |patch| fold.apply(patch.*);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+
+    if (fold.retry) |policy| {
+        try out.appendSlice(alloc, "Retry policy: ");
+        try out.appendSlice(alloc, @tagName(policy));
+        try out.appendSlice(alloc, ".\n");
+    }
+    if (fold.checklist) |steps| {
+        try out.appendSlice(alloc, "Before acting:\n");
+        for (steps, 1..) |step, n| {
+            try appendNumbered(alloc, &out, n, step);
+        }
+    }
+    if (fold.instruction) |text| {
+        try out.appendSlice(alloc, text);
+    }
+
+    return .{
+        .prompt_suffix = try out.toOwnedSlice(alloc),
+        .tool_order = fold.tools,
+    };
+}
+
+fn appendNumbered(alloc: std.mem.Allocator, out: *std.ArrayList(u8), n: usize, step: []const u8) !void {
+    var buf: [24]u8 = undefined;
+    const prefix = std.fmt.bufPrint(&buf, "{d}. ", .{n}) catch return error.OutOfMemory;
+    try out.appendSlice(alloc, prefix);
+    try out.appendSlice(alloc, step);
+    try out.append(alloc, '\n');
+}
+
 pub const CandidatePair = struct {
     accepted: []Patch,
 
@@ -624,4 +690,30 @@ test "parseCandidates drops deny phrases folded across whitespace" {
     try std.testing.expectEqual(@as(usize, 1), pair.accepted.len);
     try std.testing.expect(pair.accepted[0] == .append_instruction);
     try std.testing.expectEqualStrings("Check the build first.", pair.accepted[0].append_instruction);
+}
+
+test "renderOverlay turns a stack plus a delta into prompt text and tool order" {
+    const alloc = std.testing.allocator;
+    const stack = [_]Patch{
+        .{ .retry_policy = .once_on_error },
+    };
+    const delta = Patch{ .append_instruction = "Read the file before editing." };
+    const overlay = try renderOverlay(alloc, &stack, &delta);
+    defer alloc.free(overlay.prompt_suffix);
+    try std.testing.expect(std.mem.indexOf(u8, overlay.prompt_suffix, "once_on_error") != null);
+    try std.testing.expect(std.mem.indexOf(u8, overlay.prompt_suffix, "Read the file before editing.") != null);
+    try std.testing.expectEqual(@as(usize, 0), overlay.tool_order.len);
+}
+
+test "renderOverlay lets a delta tool_order replace the stack tool_order" {
+    const alloc = std.testing.allocator;
+    const stack_names = [_][]const u8{ "file_read", "file_edit" };
+    const delta_names = [_][]const u8{ "file_edit", "file_read" };
+    const stack = [_]Patch{
+        .{ .tool_order = &stack_names },
+    };
+    const delta = Patch{ .tool_order = &delta_names };
+    const overlay = try renderOverlay(alloc, &stack, &delta);
+    defer alloc.free(overlay.prompt_suffix);
+    try std.testing.expectEqualSlices([]const u8, &delta_names, overlay.tool_order);
 }
