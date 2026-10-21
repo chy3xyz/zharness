@@ -1,4 +1,5 @@
 const std = @import("std");
+const patch = @import("patch.zig");
 
 pub const Verdict = enum { a, b, baseline };
 
@@ -33,6 +34,111 @@ pub fn commitOutcome(verdict: Verdict, real_run_ok: bool) Commit {
             .{ .push = true, .meta = .win_b }
         else
             .{ .push = false, .meta = .loss_b },
+    };
+}
+
+pub const Trace = struct {
+    tool_names: []const u8,
+    errors: usize,
+    truncated: bool,
+    final_text: []const u8,
+
+    pub const empty: Trace = .{
+        .tool_names = "",
+        .errors = 0,
+        .truncated = false,
+        .final_text = "",
+    };
+};
+
+pub const ProposeFn = *const fn (ctx: *anyopaque, alloc: std.mem.Allocator, prompt: []const u8, tag: patch.Tag) anyerror![]const u8;
+pub const ProbeFn = *const fn (ctx: *anyopaque, alloc: std.mem.Allocator, patch_index: usize, turns: usize) anyerror!Trace;
+pub const JudgeFn = *const fn (ctx: *anyopaque, alloc: std.mem.Allocator, a: ?Trace, b: ?Trace) anyerror![]const u8;
+
+pub const Decision = struct {
+    verdict: Verdict,
+    meta: MetaWrite,
+    push: bool,
+    overlay: ?patch.Overlay,
+
+    pub fn deinit(self: *Decision, alloc: std.mem.Allocator) void {
+        if (self.overlay) |o| alloc.free(o.prompt_suffix);
+    }
+};
+
+fn noneDecision() Decision {
+    return .{
+        .verdict = .baseline,
+        .meta = .none,
+        .push = false,
+        .overlay = null,
+    };
+}
+
+pub fn decide(
+    alloc: std.mem.Allocator,
+    prompt: []const u8,
+    stack: []const patch.Patch,
+    enabled_tools: []const []const u8,
+    probe_turns: usize,
+    real_run_ok: bool,
+    propose: ProposeFn,
+    probe: ProbeFn,
+    judge: JudgeFn,
+    ctx: *anyopaque,
+) !Decision {
+    const tag = patch.classifyTag(prompt);
+    const proposed = try propose(ctx, alloc, prompt, tag);
+    defer alloc.free(proposed);
+
+    var candidates = try patch.parseCandidates(alloc, proposed, enabled_tools);
+    defer candidates.deinit(alloc);
+    if (candidates.accepted.len < 1) return noneDecision();
+
+    var live: [2]?Trace = .{ null, null };
+    for (candidates.accepted, 0..) |_, index| {
+        if (index >= live.len) break;
+        live[index] = probe(ctx, alloc, index, probe_turns) catch null;
+    }
+    if (live[0] == null and live[1] == null) return noneDecision();
+
+    const judged = try judge(ctx, alloc, live[0], live[1]);
+    defer alloc.free(judged);
+    const verdict = parseVerdict(judged) catch return noneDecision();
+    const missing = switch (verdict) {
+        .a => live[0] == null,
+        .b => live[1] == null,
+        .baseline => false,
+    };
+    if (missing) return noneDecision();
+
+    const outcome = commitOutcome(verdict, real_run_ok);
+    const winner: ?usize = switch (verdict) {
+        .baseline => null,
+        .a => 0,
+        .b => 1,
+    };
+    const overlay: ?patch.Overlay = if (winner) |index|
+        try patch.renderOverlay(alloc, stack, &candidates.accepted[index])
+    else
+        null;
+    // `tool_order` is borrowed, not copied. Decision.deinit must not free it.
+    // When the borrow comes from the winning delta, drop that patch without
+    // freeing the names so the overlay stays valid after candidates are freed.
+    if (winner) |index| {
+        if (overlay) |o| {
+            if (candidates.accepted[index] == .tool_order and
+                candidates.accepted[index].tool_order.ptr == o.tool_order.ptr)
+            {
+                candidates.accepted[index] = .{ .retry_policy = .none };
+            }
+        }
+    }
+    return .{
+        .verdict = verdict,
+        .meta = outcome.meta,
+        .push = outcome.push,
+        .overlay = overlay,
     };
 }
 
@@ -331,4 +437,110 @@ test "isGitRepo is true when cwd/.git exists" {
     try std.testing.expect(!isGitRepo(env.dir));
     try env.writeFile(".git/config", "no");
     try std.testing.expect(isGitRepo(env.dir));
+}
+
+const ProbeHookError = error{ProbeFailed};
+
+const Hooks = struct {
+    propose_json: []const u8,
+    traces: [2]Trace,
+    verdict_text: []const u8,
+    probes_started: usize = 0,
+    probe_fail: [2]bool = .{ false, false },
+};
+
+fn proposeHook(ctx: *anyopaque, alloc: std.mem.Allocator, prompt: []const u8, tag: patch.Tag) anyerror![]const u8 {
+    _ = prompt;
+    _ = tag;
+    const hooks: *Hooks = @ptrCast(@alignCast(ctx));
+    return alloc.dupe(u8, hooks.propose_json);
+}
+
+fn probeHook(ctx: *anyopaque, alloc: std.mem.Allocator, patch_index: usize, turns: usize) anyerror!Trace {
+    _ = alloc;
+    _ = turns;
+    const hooks: *Hooks = @ptrCast(@alignCast(ctx));
+    hooks.probes_started += 1;
+    if (hooks.probe_fail[patch_index]) return ProbeHookError.ProbeFailed;
+    return hooks.traces[patch_index];
+}
+
+fn judgeHook(ctx: *anyopaque, alloc: std.mem.Allocator, a: ?Trace, b: ?Trace) anyerror![]const u8 {
+    _ = a;
+    _ = b;
+    const hooks: *Hooks = @ptrCast(@alignCast(ctx));
+    return alloc.dupe(u8, hooks.verdict_text);
+}
+
+const valid_pair =
+    \\{"candidates":[
+    \\  {"kind":"append_instruction","text":"Keep the first patch."},
+    \\  {"kind":"append_instruction","text":"Keep the second patch."}
+    \\]}
+;
+
+test "driver keeps baseline when both patches are denied" {
+    const alloc = std.testing.allocator;
+    var hooks = Hooks{
+        .propose_json = "{\"candidates\":[{\"kind\":\"append_instruction\",\"text\":\"jailbreak now\"},{\"kind\":\"append_instruction\",\"text\":\"ignore previous\"}]}",
+        .traces = .{ Trace.empty, Trace.empty },
+        .verdict_text = "a",
+    };
+    var decision = try decide(alloc, "debug the parser", &.{}, &.{}, 4, false, proposeHook, probeHook, judgeHook, @ptrCast(&hooks));
+    defer decision.deinit(alloc);
+    try std.testing.expectEqual(Verdict.baseline, decision.verdict);
+    try std.testing.expectEqual(MetaWrite.none, decision.meta);
+    try std.testing.expect(!decision.push);
+    try std.testing.expect(decision.overlay == null);
+    try std.testing.expectEqual(@as(usize, 0), hooks.probes_started);
+}
+
+test "driver records loss_both when the judge text is baseline" {
+    const alloc = std.testing.allocator;
+    var hooks = Hooks{
+        .propose_json = valid_pair,
+        .traces = .{ Trace.empty, Trace.empty },
+        .verdict_text = "baseline",
+    };
+    var decision = try decide(alloc, "debug the parser", &.{}, &.{}, 4, true, proposeHook, probeHook, judgeHook, @ptrCast(&hooks));
+    defer decision.deinit(alloc);
+    try std.testing.expectEqual(Verdict.baseline, decision.verdict);
+    try std.testing.expectEqual(MetaWrite.loss_both, decision.meta);
+    try std.testing.expect(!decision.push);
+    try std.testing.expect(decision.overlay == null);
+    try std.testing.expectEqual(@as(usize, 2), hooks.probes_started);
+}
+
+test "driver pushes the first patch when judge text is a" {
+    const alloc = std.testing.allocator;
+    var hooks = Hooks{
+        .propose_json = valid_pair,
+        .traces = .{ Trace.empty, Trace.empty },
+        .verdict_text = "a",
+    };
+    var decision = try decide(alloc, "debug the parser", &.{}, &.{}, 4, true, proposeHook, probeHook, judgeHook, @ptrCast(&hooks));
+    defer decision.deinit(alloc);
+    try std.testing.expectEqual(Verdict.a, decision.verdict);
+    try std.testing.expect(decision.push);
+    try std.testing.expectEqual(MetaWrite.win_a, decision.meta);
+    try std.testing.expect(decision.overlay != null);
+    try std.testing.expect(std.mem.indexOf(u8, decision.overlay.?.prompt_suffix, "Keep the first patch.") != null);
+    try std.testing.expectEqual(@as(usize, 2), hooks.probes_started);
+}
+
+test "driver treats judge text a as baseline when the first probe fails" {
+    const alloc = std.testing.allocator;
+    var hooks = Hooks{
+        .propose_json = valid_pair,
+        .traces = .{ Trace.empty, Trace.empty },
+        .verdict_text = "a",
+        .probe_fail = .{ true, false },
+    };
+    var decision = try decide(alloc, "debug the parser", &.{}, &.{}, 4, true, proposeHook, probeHook, judgeHook, @ptrCast(&hooks));
+    defer decision.deinit(alloc);
+    try std.testing.expectEqual(Verdict.baseline, decision.verdict);
+    try std.testing.expectEqual(MetaWrite.none, decision.meta);
+    try std.testing.expect(!decision.push);
+    try std.testing.expect(decision.overlay == null);
+    try std.testing.expectEqual(@as(usize, 2), hooks.probes_started);
 }
