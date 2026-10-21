@@ -118,6 +118,7 @@ comptime {
     _ = @import("dynamic/wire.zig");
     _ = @import("rsi/patch.zig");
     _ = @import("rsi/store.zig");
+    _ = @import("rsi/driver.zig");
 }
 
 comptime {
