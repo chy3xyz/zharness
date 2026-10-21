@@ -68,6 +68,7 @@ pub fn isGitRepo(cwd_path: []const u8) bool {
 }
 
 /// Copy `src` into `dest`, skipping dependency and VCS directories.
+/// Returns `error.Overlaps` when `src` and `dest` are the same path.
 /// Deletes `dest` and returns `error.TooLarge` when copied file bytes exceed `max_bytes`.
 pub fn copyTree(
     alloc: std.mem.Allocator,
@@ -76,9 +77,10 @@ pub fn copyTree(
     dest: []const u8,
     max_bytes: usize,
 ) !void {
+    if (pathsEqual(src, dest)) return error.Overlaps;
     var copied: usize = 0;
     copyDir(alloc, io, src, dest, max_bytes, &copied) catch |err| {
-        removeTree(io, dest);
+        if (!pathsEqual(dest, src)) removeTree(io, dest);
         return err;
     };
 }
@@ -294,6 +296,20 @@ test "copyTree skips excluded directory names" {
     try std.testing.expect(!env.fileExists("dest/zig-out/bin/zh"));
     try std.testing.expect(!env.fileExists("dest/.zig-cache/h/foo"));
     try std.testing.expect(!env.fileExists("dest/.zharness/rsi/last.json"));
+}
+
+test "copyTree refuses to copy a directory onto itself" {
+    const alloc = std.testing.allocator;
+    var env = try TestDir.setup(alloc);
+    defer env.teardown(alloc);
+    try env.writeFile("keep.txt", "ok");
+    try std.testing.expectError(error.Overlaps, copyTree(alloc, env.io(), env.dir, env.dir, 1));
+    try std.testing.expect(env.fileExists("keep.txt"));
+
+    const slashed = try std.fmt.allocPrint(alloc, "{s}/", .{env.dir});
+    defer alloc.free(slashed);
+    try std.testing.expectError(error.Overlaps, copyTree(alloc, env.io(), slashed, env.dir, 1));
+    try std.testing.expect(env.fileExists("keep.txt"));
 }
 
 test "copyTree deletes dest when copied bytes exceed max_bytes" {
