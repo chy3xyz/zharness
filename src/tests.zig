@@ -109,6 +109,7 @@ comptime {
     _ = @import("tool/ask_user.zig");
     _ = @import("tool/commands.zig");
     _ = @import("tool/attachments.zig");
+    _ = @import("tool/registry.zig");
     _ = @import("todo/todo.zig");
     _ = @import("web/provider.zig");
     // Dynamic Cordis runtime — pulls in src/dynamic/{registry,sandbox,lifecycle,wire}.zig.
