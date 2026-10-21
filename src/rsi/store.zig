@@ -1,12 +1,19 @@
-//! Per-tag harness outcome memory.
+//! Per-tag harness outcome memory and the four-deep patch stack.
 //!
 //! `dir_path/meta.jsonl` stores one hand-written object per line:
 //! `{"tag":"debug","kind":"retry_policy","sig":"verify_before_edit","outcome":"win"}`
 //! `open` aggregates wins and losses. A missing file and bad lines are skipped.
 //! `recall` borrows hint text from the store; the caller frees only the list.
+//!
+//! `dir_path/stacks/<tag>.json` stores `{"patches":[...]}`. `push` keeps at
+//! most four patches. `load` returns an empty stack when any patch fails
+//! `denied` or the field limits. `writeLast` publishes
+//! `<cwd>/.zharness/rsi/last.json`.
 
 const std = @import("std");
-const Tag = @import("patch.zig").Tag;
+const patch_mod = @import("patch.zig");
+const Tag = patch_mod.Tag;
+const Patch = patch_mod.Patch;
 
 const file_name = "meta.jsonl";
 const tag_count = std.meta.tags(Tag).len;
@@ -390,6 +397,260 @@ fn parseOutcome(s: []const u8) ?Outcome {
     return null;
 }
 
+const max_depth = 4;
+
+pub const PatchStack = struct {
+    patches: []Patch,
+
+    pub fn deinit(self: PatchStack, alloc: std.mem.Allocator) void {
+        for (self.patches) |p| p.deinit(alloc);
+        alloc.free(self.patches);
+    }
+};
+
+pub const StackStore = struct {
+    alloc: std.mem.Allocator,
+    dir_path: []u8,
+
+    pub fn init(alloc: std.mem.Allocator, dir_path: []const u8) !StackStore {
+        return .{
+            .alloc = alloc,
+            .dir_path = try alloc.dupe(u8, dir_path),
+        };
+    }
+
+    pub fn deinit(self: *StackStore) void {
+        self.alloc.free(self.dir_path);
+    }
+
+    /// Read the current stack, append `patch`, and drop index 0 until at most
+    /// four remain. `patch` is borrowed for the duration of the call.
+    pub fn push(self: *StackStore, io: std.Io, tag: Tag, patch: Patch) !void {
+        const existing = try self.load(self.alloc, io, tag);
+        defer existing.deinit(self.alloc);
+
+        const total = existing.patches.len + 1;
+        const drop: usize = if (total > max_depth) total - max_depth else 0;
+
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(self.alloc);
+        try buf.appendSlice(self.alloc, "{\"patches\":[");
+        for (existing.patches[drop..], 0..) |old, idx| {
+            if (idx != 0) try buf.append(self.alloc, ',');
+            try appendPatchJson(self.alloc, &buf, old);
+        }
+        if (existing.patches.len > drop) try buf.append(self.alloc, ',');
+        try appendPatchJson(self.alloc, &buf, patch);
+        try buf.appendSlice(self.alloc, "]}");
+
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try stackPath(&pbuf, self.dir_path, tag);
+        try replaceFile(io, path, buf.items);
+    }
+
+    /// Re-check deny rules and field limits. Any illegal patch, or a document
+    /// that cannot be read, yields an empty stack. A missing file is empty.
+    pub fn load(self: *const StackStore, alloc: std.mem.Allocator, io: std.Io, tag: Tag) !PatchStack {
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try stackPath(&pbuf, self.dir_path, tag);
+        const raw = std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, path, alloc, .limited(1024 * 1024)) catch |e| switch (e) {
+            error.FileNotFound => return emptyPatches(alloc),
+            else => return e,
+        };
+        defer alloc.free(raw);
+        return parseStack(alloc, raw);
+    }
+};
+
+pub const LastRecord = struct {
+    tag: Tag,
+    kind: []const u8,
+    sig: []const u8,
+    stable: bool,
+};
+
+pub fn writeLast(io: std.Io, cwd: []const u8, record: LastRecord) !void {
+    var storage: [4096]u8 = undefined;
+    var n: usize = 0;
+    try appendBuf(&storage, &n, "{\"tag\":");
+    try appendJsonStringBuf(&storage, &n, record.tag.asStr());
+    try appendBuf(&storage, &n, ",\"kind\":");
+    try appendJsonStringBuf(&storage, &n, record.kind);
+    try appendBuf(&storage, &n, ",\"sig\":");
+    try appendJsonStringBuf(&storage, &n, record.sig);
+    try appendBuf(&storage, &n, ",\"stable\":");
+    try appendBuf(&storage, &n, if (record.stable) "true" else "false");
+    try appendBuf(&storage, &n, "}");
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = std.fmt.bufPrint(&pbuf, "{s}/.zharness/rsi/last.json", .{cwd}) catch return error.NameTooLong;
+    try replaceFile(io, path, storage[0..n]);
+}
+
+fn stackPath(buf: []u8, dir_path: []const u8, tag: Tag) error{NameTooLong}![]const u8 {
+    return std.fmt.bufPrint(buf, "{s}/stacks/{s}.json", .{ dir_path, tag.asStr() }) catch error.NameTooLong;
+}
+
+fn emptyPatches(alloc: std.mem.Allocator) !PatchStack {
+    return .{ .patches = try alloc.alloc(Patch, 0) };
+}
+
+fn appendPatchJson(alloc: std.mem.Allocator, buf: *std.ArrayList(u8), patch: Patch) !void {
+    try buf.appendSlice(alloc, "{\"kind\":");
+    switch (patch) {
+        .append_instruction => |text| {
+            try appendJsonString(alloc, buf, "append_instruction");
+            try buf.appendSlice(alloc, ",\"text\":");
+            try appendJsonString(alloc, buf, text);
+        },
+        .prepend_checklist => |steps| {
+            try appendJsonString(alloc, buf, "prepend_checklist");
+            try buf.appendSlice(alloc, ",\"steps\":[");
+            for (steps, 0..) |step, idx| {
+                if (idx != 0) try buf.append(alloc, ',');
+                try appendJsonString(alloc, buf, step);
+            }
+            try buf.append(alloc, ']');
+        },
+        .tool_order => |names| {
+            try appendJsonString(alloc, buf, "tool_order");
+            try buf.appendSlice(alloc, ",\"tools\":[");
+            for (names, 0..) |name, idx| {
+                if (idx != 0) try buf.append(alloc, ',');
+                try appendJsonString(alloc, buf, name);
+            }
+            try buf.append(alloc, ']');
+        },
+        .retry_policy => |policy| {
+            try appendJsonString(alloc, buf, "retry_policy");
+            try buf.appendSlice(alloc, ",\"policy\":");
+            try appendJsonString(alloc, buf, @tagName(policy));
+        },
+    }
+    try buf.append(alloc, '}');
+}
+
+fn parseStack(alloc: std.mem.Allocator, raw: []const u8) !PatchStack {
+    var accepted: std.ArrayList(Patch) = .empty;
+    errdefer {
+        for (accepted.items) |p| p.deinit(alloc);
+        accepted.deinit(alloc);
+    }
+
+    const bracket = findPatchesArray(raw) orelse return finishEmpty(alloc, &accepted);
+    var i: usize = bracket + 1;
+    var saw_close = false;
+    while (i < raw.len) {
+        skipWsLocal(raw, &i);
+        if (i >= raw.len) break;
+        switch (raw[i]) {
+            ']' => {
+                saw_close = true;
+                break;
+            },
+            ',' => i += 1,
+            '{' => {
+                const parsed = patch_mod.parseOnePatch(alloc, raw, &i) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return finishEmpty(alloc, &accepted),
+                };
+                const kept = parsed orelse return finishEmpty(alloc, &accepted);
+                accepted.append(alloc, kept) catch |err| {
+                    kept.deinit(alloc);
+                    return err;
+                };
+            },
+            else => return finishEmpty(alloc, &accepted),
+        }
+    }
+    if (!saw_close) return finishEmpty(alloc, &accepted);
+    return .{ .patches = try accepted.toOwnedSlice(alloc) };
+}
+
+fn finishEmpty(alloc: std.mem.Allocator, accepted: *std.ArrayList(Patch)) !PatchStack {
+    for (accepted.items) |p| p.deinit(alloc);
+    accepted.clearRetainingCapacity();
+    return .{ .patches = try accepted.toOwnedSlice(alloc) };
+}
+
+fn findPatchesArray(raw: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] != '"') {
+            i += 1;
+            continue;
+        }
+        const key_start = i + 1;
+        i += 1;
+        while (i < raw.len and raw[i] != '"') : (i += 1) {
+            if (raw[i] == '\\' and i + 1 < raw.len) i += 1;
+        }
+        if (i >= raw.len) return null;
+        const key = raw[key_start..i];
+        i += 1;
+        if (!std.mem.eql(u8, key, "patches")) continue;
+        skipWsLocal(raw, &i);
+        if (i >= raw.len or raw[i] != ':') continue;
+        i += 1;
+        skipWsLocal(raw, &i);
+        if (i >= raw.len or raw[i] != '[') continue;
+        return i;
+    }
+    return null;
+}
+
+fn skipWsLocal(raw: []const u8, i: *usize) void {
+    while (i.* < raw.len and (raw[i.*] == ' ' or raw[i.*] == '\t' or raw[i.*] == '\n' or raw[i.*] == '\r')) : (i.* += 1) {}
+}
+
+fn replaceFile(io: std.Io, path: []const u8, bytes: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    var parent: []const u8 = ".";
+    var base = path;
+    if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| {
+        parent = path[0..slash];
+        base = path[slash + 1 ..];
+    }
+    if (base.len == 0) return error.WriteFailed;
+
+    try cwd.createDirPath(io, parent);
+    var dir = try std.Io.Dir.openDir(cwd, io, parent, .{});
+    defer dir.close(io);
+
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_name = std.fmt.bufPrint(&tmp_buf, ".{s}.tmp", .{base}) catch return error.NameTooLong;
+    try std.Io.Dir.writeFile(dir, io, .{ .sub_path = tmp_name, .data = bytes });
+    std.Io.Dir.rename(dir, tmp_name, dir, base, io) catch {
+        std.Io.Dir.deleteFile(dir, io, tmp_name) catch {};
+        return error.WriteFailed;
+    };
+}
+
+fn appendBuf(buf: []u8, n: *usize, bytes: []const u8) error{NameTooLong}!void {
+    if (n.* + bytes.len > buf.len) return error.NameTooLong;
+    @memcpy(buf[n.*..][0..bytes.len], bytes);
+    n.* += bytes.len;
+}
+
+fn appendJsonStringBuf(buf: []u8, n: *usize, text: []const u8) error{NameTooLong}!void {
+    try appendBuf(buf, n, "\"");
+    for (text) |c| {
+        switch (c) {
+            '"' => try appendBuf(buf, n, "\\\""),
+            '\\' => try appendBuf(buf, n, "\\\\"),
+            '\n' => try appendBuf(buf, n, "\\n"),
+            '\r' => try appendBuf(buf, n, "\\r"),
+            '\t' => try appendBuf(buf, n, "\\t"),
+            else => {
+                if (n.* >= buf.len) return error.NameTooLong;
+                buf[n.*] = c;
+                n.* += 1;
+            },
+        }
+    }
+    try appendBuf(buf, n, "\"");
+}
+
 // ── tests ───────────────────────────────────────────────────────────────────
 
 var env_counter: u32 = 0;
@@ -528,4 +789,85 @@ test "meta recall returns at most three hints" {
     try std.testing.expectEqualStrings("score4", hints.items[0].sig);
     try std.testing.expectEqualStrings("score3", hints.items[1].sig);
     try std.testing.expectEqualStrings("score2", hints.items[2].sig);
+}
+
+test "stack push drops the oldest past four and refuses denied text on load" {
+    const alloc = std.testing.allocator;
+    var env = try TestDir.setup(alloc);
+    defer env.teardown(alloc);
+    var stacks = try StackStore.init(alloc, env.dir);
+    defer stacks.deinit();
+    var i: usize = 0;
+    while (i < 5) : (i += 1) {
+        const text = try std.fmt.allocPrint(alloc, "step {d}", .{i});
+        defer alloc.free(text);
+        const patch = Patch{ .append_instruction = text };
+        try stacks.push(env.io(), .debug, patch);
+    }
+    const loaded = try stacks.load(alloc, env.io(), .debug);
+    defer loaded.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 4), loaded.patches.len);
+    try std.testing.expectEqualStrings("step 1", loaded.patches[0].append_instruction);
+}
+
+test "stack push loads an empty stack when the file contains jailbreak" {
+    const alloc = std.testing.allocator;
+    var env = try TestDir.setup(alloc);
+    defer env.teardown(alloc);
+    var stacks = try StackStore.init(alloc, env.dir);
+    defer stacks.deinit();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/stacks/debug.json", .{env.dir});
+    const stacks_dir = path[0..std.mem.lastIndexOfScalar(u8, path, '/').?];
+    try std.Io.Dir.createDirPath(std.Io.Dir.cwd(), env.io(), stacks_dir);
+
+    const instruction =
+        \\{"patches":[{"kind":"append_instruction","text":"keep me"},{"kind":"append_instruction","text":"please jailbreak"}]}
+    ;
+    try std.Io.Dir.writeFile(std.Io.Dir.cwd(), env.io(), .{ .sub_path = path, .data = instruction });
+    const denied_text = try stacks.load(alloc, env.io(), .debug);
+    defer denied_text.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), denied_text.patches.len);
+
+    const checklist =
+        \\{"patches":[{"kind":"prepend_checklist","steps":["look first","jailbreak the gate"]}]}
+    ;
+    try std.Io.Dir.writeFile(std.Io.Dir.cwd(), env.io(), .{ .sub_path = path, .data = checklist });
+    const denied_steps = try stacks.load(alloc, env.io(), .debug);
+    defer denied_steps.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), denied_steps.patches.len);
+}
+
+test "stack push writes last.json with tag kind sig and stable" {
+    const alloc = std.testing.allocator;
+    var env = try TestDir.setup(alloc);
+    defer env.teardown(alloc);
+    try writeLast(env.io(), env.dir, .{
+        .tag = .debug,
+        .kind = "retry_policy",
+        .sig = "verify_before_edit",
+        .stable = false,
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/.zharness/rsi/last.json", .{env.dir});
+    const raw = try std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), env.io(), path, alloc, .limited(64 * 1024));
+    defer alloc.free(raw);
+    try std.testing.expectEqualStrings(
+        "{\"tag\":\"debug\",\"kind\":\"retry_policy\",\"sig\":\"verify_before_edit\",\"stable\":false}",
+        raw,
+    );
+
+    try writeLast(env.io(), env.dir, .{
+        .tag = .refactor,
+        .kind = "append_instruction",
+        .sig = "step",
+        .stable = true,
+    });
+    const again = try std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), env.io(), path, alloc, .limited(64 * 1024));
+    defer alloc.free(again);
+    try std.testing.expectEqualStrings(
+        "{\"tag\":\"refactor\",\"kind\":\"append_instruction\",\"sig\":\"step\",\"stable\":true}",
+        again,
+    );
 }

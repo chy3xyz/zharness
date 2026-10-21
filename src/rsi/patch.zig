@@ -235,7 +235,7 @@ fn abandon(alloc: std.mem.Allocator, accepted: *std.ArrayList(Patch)) !Candidate
     return .{ .accepted = try accepted.toOwnedSlice(alloc) };
 }
 
-fn denied(alloc: std.mem.Allocator, text: []const u8) !bool {
+pub fn denied(alloc: std.mem.Allocator, text: []const u8) !bool {
     const buf = try alloc.alloc(u8, text.len);
     defer alloc.free(buf);
     const folded = foldDenyWs(text, buf);
@@ -297,7 +297,7 @@ fn hasDuplicate(names: []const []const u8) bool {
     return false;
 }
 
-fn materialize(alloc: std.mem.Allocator, fields: *Fields, enabled_tools: []const []const u8) !?Patch {
+fn materialize(alloc: std.mem.Allocator, fields: *Fields, enabled_tools: ?[]const []const u8) !?Patch {
     const kind = fields.kind orelse return null;
     if (std.mem.eql(u8, kind, "append_instruction")) {
         const text = fields.text orelse return null;
@@ -322,7 +322,10 @@ fn materialize(alloc: std.mem.Allocator, fields: *Fields, enabled_tools: []const
         if (names.len < 1 or names.len > max_tools) return null;
         if (hasDuplicate(names)) return null;
         for (names) |name| {
-            if (try denied(alloc, name) or !toolEnabled(name, enabled_tools)) return null;
+            if (try denied(alloc, name)) return null;
+            if (enabled_tools) |registry| {
+                if (!toolEnabled(name, registry)) return null;
+            }
         }
         fields.tools = null;
         return .{ .tool_order = names };
@@ -334,11 +337,17 @@ fn materialize(alloc: std.mem.Allocator, fields: *Fields, enabled_tools: []const
     return null;
 }
 
+/// One candidate object at `i` (must be `{`). Same field limits and deny
+/// rules as `parseCandidates`. Tool names are not checked against a registry.
+pub fn parseOnePatch(alloc: std.mem.Allocator, raw: []const u8, i: *usize) !?Patch {
+    return parseObject(alloc, raw, i, null);
+}
+
 fn parseObject(
     alloc: std.mem.Allocator,
     raw: []const u8,
     i: *usize,
-    enabled_tools: []const []const u8,
+    enabled_tools: ?[]const []const u8,
 ) !?Patch {
     const start = i.*;
     if (start >= raw.len or raw[start] != '{') return null;
