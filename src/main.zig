@@ -902,6 +902,8 @@ pub const LoopExtensions = struct {
     session_id: []const u8 = "",
     /// Approval policy consulted by the permission gate (from config).
     approval_mode: config.Config.ApprovalMode = .ask,
+    /// RSI probe: refuse terminal shells, which ignore the loop cwd.
+    isolate: bool = false,
     /// The owning loop (set after construction) for image attachments.
     loop: ?*agent.AgentLoop = null,
 
@@ -1028,7 +1030,16 @@ pub const LoopExtensions = struct {
     fn execTool(ctx: *anyopaque, alloc: std.mem.Allocator, io: std.Io, call: tool_builtin.ToolCall) anyerror!?tool_builtin.ToolResult {
         const self: *LoopExtensions = @ptrCast(@alignCast(ctx));
         if (jobs_tool.isJobTool(call.name)) return try jobs_tool.execute(alloc, io, self.cwd, call);
-        if (terminal_mod.isTerminalTool(call.name)) return try terminal_mod.execute(alloc, call);
+        if (terminal_mod.isTerminalTool(call.name)) {
+            if (self.isolate) {
+                return .{
+                    .success = false,
+                    .output = "",
+                    .err_msg = try alloc.dupe(u8, "terminal tools are unavailable in an isolated probe"),
+                };
+            }
+            return try terminal_mod.execute(alloc, call);
+        }
         if (session_query.isSessionQueryTool(call.name)) return try session_query.execute(alloc, io, self.cwd, call);
         if (schedule_mod.isScheduleTool(call.name)) return try schedule_mod.execute(alloc, call);
         if (lsp_tool.isLspTool(call.name)) return try lsp_tool.execute(alloc, io, self.cwd, call);
@@ -1395,7 +1406,7 @@ fn serveRunTask(
     defer run_cfg.deinit();
     // Run on the server's long-lived allocator, then re-home the answer into
     // the request arena the API layer frees from.
-    const answer = try agentRunOnce(st.alloc, &run_cfg, st.opts, prompt, session_id);
+    const answer = try agentRunOnce(st.alloc, &run_cfg, st.opts, prompt, session_id, null);
     defer st.alloc.free(answer);
     return try alloc.dupe(u8, answer);
 }
@@ -2002,7 +2013,7 @@ fn runDetachedForGui(alloc: std.mem.Allocator, base_cfg: *config.Config, ov: Ser
     }
 
     hostPublishFmtSession(session_id, true);
-    _ = agentRunOnce(alloc, &run_cfg, run_opts, prompt, session_id) catch {
+    _ = agentRunOnce(alloc, &run_cfg, run_opts, prompt, session_id, null) catch {
         if (g_mux_run_error == null) g_mux_run_error = gpaAlloc().dupe(u8, "run failed") catch null;
         const step_data = std.fmt.allocPrint(gpaAlloc(), "{{\"turn\":{d},\"step\":0}}", .{g_current_turn}) catch return;
         defer gpaAlloc().free(step_data);
@@ -2188,7 +2199,7 @@ fn wfStepRunner(
         // Per-step turn budget rides through a config copy.
         st.cfg.max_turns = mt;
     }
-    const answer = try agentRunOnce(st.alloc, st.cfg, opts, prompt_buf.items, null);
+    const answer = try agentRunOnce(st.alloc, st.cfg, opts, prompt_buf.items, null, null);
     // Re-home into the executor's expected allocator (`alloc` here is the
     // caller-provided one; agentRunOnce used the state's allocator).
     defer st.alloc.free(answer);
@@ -2449,6 +2460,9 @@ pub const LoopOpts = struct {
     /// workspace directory). Storage (transcripts/checkpoints/logs) stays at
     /// cfg.cwd regardless; only AgentLoop/spawn/run_code/persona see this.
     exec_cwd: ?[]const u8 = null,
+    /// RSI probe only. Extension cwd and checkpoints follow `exec_cwd`, and
+    /// terminal shells are not registered. A real `zh run` leaves this false.
+    isolate: bool = false,
     /// Opt-in contrastive harness pass. Only `zh run` sets this.
     rsi: bool = false,
     /// Appended to the system prompt for this loop (RSI overlay). Empty skips.
@@ -2572,9 +2586,10 @@ fn buildLoop(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts) !Bui
         .todo_board = todo_board,
         .plugins = plugins_reg,
         .wasm = wasm_reg,
-        .cwd = cfg.cwd,
+        .cwd = if (opts.isolate) run_cwd else cfg.cwd,
         .session_id = opts.session_id,
         .approval_mode = cfg.approval_mode,
+        .isolate = opts.isolate,
     };
     const ext_iface = try alloc.create(agent.Extensions);
     errdefer alloc.destroy(ext_iface);
@@ -2605,7 +2620,7 @@ fn buildLoop(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts) !Bui
     try present_mod.register(tools);
     try jobs_tool.register(tools);
     try read_image_mod.register(tools);
-    try terminal_mod.register(tools);
+    if (!opts.isolate) try terminal_mod.register(tools);
     try session_query.register(tools);
     try schedule_mod.register(tools);
     try lsp_tool.register(tools);
@@ -2757,8 +2772,9 @@ fn buildLoop(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts) !Bui
         std.debug.print("[preset] {s}: {d} builtin tool(s) allowed\n", .{ spec.name, spec.tools.len });
     }
 
-    // ── checkpoints: <cwd>/.zharness/checkpoints (main-owned store) ───────
-    const cp_dir = try std.fmt.allocPrint(alloc, "{s}/.zharness/checkpoints", .{cfg.cwd});
+    // ── checkpoints: user workspace, unless this loop is an isolated probe.
+    const cp_root: []const u8 = if (opts.isolate) run_cwd else cfg.cwd;
+    const cp_dir = try std.fmt.allocPrint(alloc, "{s}/.zharness/checkpoints", .{cp_root});
     defer alloc.free(cp_dir);
     const checkpoints = try alloc.create(checkpoint.CheckpointStore);
     errdefer alloc.destroy(checkpoints);
@@ -2909,16 +2925,34 @@ fn buildLoop(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts) !Bui
     };
 }
 
+/// True when `AgentLoop.run` finished by storing `.failed` and returning the
+/// error text as a normal string. A Zig error from `run` is a separate path.
+fn runFailed(state: agent.AgentState) bool {
+    return state == .failed;
+}
+
+test "runFailed is true only for agent state failed" {
+    try std.testing.expect(runFailed(.failed));
+    try std.testing.expect(!runFailed(.completed));
+    try std.testing.expect(!runFailed(.cancelled));
+    try std.testing.expect(!runFailed(.idle));
+}
+
 /// Run one agent task end-to-end and return the final answer (caller frees).
 /// Shared by `run`, the workflow step runner, and the HTTP server. When
 /// `session_id` is given the prior transcript is seeded first and the merged
 /// transcript is persisted after the run (dev.md §XV).
+///
+/// `run_failed`, when non-null, is set after `loop.run` returns. A model
+/// failure still yields the answer text; callers that pass null keep treating
+/// that text as a normal result.
 fn agentRunOnce(
     alloc: std.mem.Allocator,
     cfg: *config.Config,
     opts: LoopOpts,
     prompt: []const u8,
     session_id: ?[]const u8,
+    run_failed: ?*bool,
 ) ![]const u8 {
     var built = try buildLoop(alloc, cfg, opts);
     defer built.deinit(alloc);
@@ -2972,6 +3006,7 @@ fn agentRunOnce(
     defer if (session_path) |p| alloc.free(p);
 
     const answer = try built.loop.run(prompt);
+    if (run_failed) |slot| slot.* = runFailed(built.ag.state);
 
     // Token accounting: provider-reported usage summed across the turns.
     const usage = built.loop.usageTotals();
@@ -3005,7 +3040,7 @@ fn runTask(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts, prompt
 }
 
 fn runBaseline(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts, prompt: []const u8, session_id: ?[]const u8) !void {
-    const answer = try agentRunOnce(alloc, cfg, opts, prompt, session_id);
+    const answer = try agentRunOnce(alloc, cfg, opts, prompt, session_id, null);
     defer alloc.free(answer);
     // onEvent already printed the final answer; trailing newline for `run`.
     if (session_id) |sid| {
@@ -3269,6 +3304,7 @@ fn rsiProbe(ctx: *anyopaque, alloc: std.mem.Allocator, patch_index: usize, turns
     probe_opts.exec_cwd = dest;
     probe_opts.session_id = "";
     probe_opts.rsi = false;
+    probe_opts.isolate = true;
     probe_opts.prompt_suffix = overlay.prompt_suffix;
     probe_opts.tool_order = overlay.tool_order;
 
@@ -3276,7 +3312,12 @@ fn rsiProbe(ctx: *anyopaque, alloc: std.mem.Allocator, patch_index: usize, turns
     rsi.cfg.max_turns = rsi.cfg.rsi_probe_turns;
     defer rsi.cfg.max_turns = saved_turns;
 
-    const answer = agentRunOnce(alloc, rsi.cfg, probe_opts, rsi.prompt, null) catch return error.ProbeFailed;
+    var probe_failed = false;
+    const answer = agentRunOnce(alloc, rsi.cfg, probe_opts, rsi.prompt, null, &probe_failed) catch return error.ProbeFailed;
+    if (probe_failed) {
+        alloc.free(answer);
+        return error.ProbeFailed;
+    }
     errdefer alloc.free(answer);
     try rsi.answers.append(alloc, answer);
     return .{
@@ -3404,7 +3445,8 @@ fn runTaskRsi(
     }
     if (selected) |candidate| rsiWriteLast(alloc, io, cfg.cwd, tag, candidate, false);
 
-    const answer = agentRunOnce(alloc, cfg, run_opts, prompt, session_id) catch |err| {
+    var run_failed = false;
+    const answer = agentRunOnce(alloc, cfg, run_opts, prompt, session_id, &run_failed) catch |err| {
         if (selected) |candidate| {
             var sig = patchSignature(alloc, candidate) catch |sig_err| {
                 rsiLog("signature", sig_err);
@@ -3417,17 +3459,30 @@ fn runTaskRsi(
     };
     defer alloc.free(answer);
 
-    if (decision.push) {
+    // A failed model turn returns its error text with state `.failed`. That
+    // is a loss: keep the pre-run last.json at stable false and show the text.
+    if (run_failed) {
         if (selected) |candidate| {
-            stacks.push(io, tag, candidate) catch |err| rsiLog("stack push", err);
+            if (patchSignature(alloc, candidate)) |sig_ok| {
+                var sig = sig_ok;
+                defer sig.deinit(alloc);
+                rsiAppend(&meta, io, tag, sig, .loss);
+            } else |err| rsiLog("signature", err);
+        }
+    } else if (decision.push) {
+        if (selected) |candidate| {
+            var stack_saved = false;
+            if (stacks.push(io, tag, candidate)) {
+                stack_saved = true;
+            } else |err| rsiLog("stack push", err);
             if (patchSignature(alloc, candidate)) |sig_ok| {
                 var sig = sig_ok;
                 defer sig.deinit(alloc);
                 rsiAppend(&meta, io, tag, sig, .win);
             } else |err| rsiLog("signature", err);
+            if (stack_saved) rsiWriteLast(alloc, io, cfg.cwd, tag, candidate, true);
         }
     }
-    if (selected) |candidate| rsiWriteLast(alloc, io, cfg.cwd, tag, candidate, true);
 
     if (session_id) |sid| {
         std.debug.print("\nsession saved: {s}/.zharness/sessions/{s}.json\n", .{ cfg.cwd, sid });
