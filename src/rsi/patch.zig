@@ -51,6 +51,496 @@ fn windowEqualsIgnoreCase(window: []const u8, needle: []const u8) bool {
     return true;
 }
 
+pub const RetryPolicy = enum {
+    none,
+    once_on_error,
+    verify_before_edit,
+};
+
+pub const Patch = union(enum) {
+    append_instruction: []const u8,
+    prepend_checklist: []const []const u8,
+    tool_order: []const []const u8,
+    retry_policy: RetryPolicy,
+
+    pub fn deinit(self: Patch, alloc: std.mem.Allocator) void {
+        switch (self) {
+            .append_instruction => |s| alloc.free(s),
+            .prepend_checklist => |steps| {
+                for (steps) |s| alloc.free(s);
+                alloc.free(steps);
+            },
+            .tool_order => |names| {
+                for (names) |s| alloc.free(s);
+                alloc.free(names);
+            },
+            .retry_policy => {},
+        }
+    }
+};
+
+pub const CandidatePair = struct {
+    accepted: []Patch,
+
+    pub fn deinit(self: CandidatePair, alloc: std.mem.Allocator) void {
+        for (self.accepted) |p| p.deinit(alloc);
+        alloc.free(self.accepted);
+    }
+};
+
+const max_accepted = 2;
+const max_text = 1024;
+const max_steps = 6;
+const max_step = 160;
+const max_tools = 32;
+
+const Fields = struct {
+    kind: ?[]u8 = null,
+    text: ?[]u8 = null,
+    policy: ?[]u8 = null,
+    steps: ?[][]const u8 = null,
+    tools: ?[][]const u8 = null,
+    tools_rejected: bool = false,
+
+    fn deinit(self: *Fields, alloc: std.mem.Allocator) void {
+        if (self.kind) |s| alloc.free(s);
+        if (self.text) |s| alloc.free(s);
+        if (self.policy) |s| alloc.free(s);
+        freeStrList(alloc, self.steps);
+        freeStrList(alloc, self.tools);
+        self.* = .{};
+    }
+};
+
+/// Scans `candidates` in order. Keeps at most two patches that pass validation.
+/// Unparseable input returns an empty slice; allocator failures still return an error.
+pub fn parseCandidates(
+    alloc: std.mem.Allocator,
+    raw: []const u8,
+    enabled_tools: []const []const u8,
+) !CandidatePair {
+    var accepted: std.ArrayList(Patch) = .empty;
+    errdefer {
+        for (accepted.items) |p| p.deinit(alloc);
+        accepted.deinit(alloc);
+    }
+
+    const bracket = findCandidatesArray(raw) orelse {
+        return .{ .accepted = try accepted.toOwnedSlice(alloc) };
+    };
+    var i = bracket + 1;
+    while (accepted.items.len < max_accepted and i < raw.len) {
+        skipWs(raw, &i);
+        if (i >= raw.len) break;
+        switch (raw[i]) {
+            ']' => break,
+            ',' => i += 1,
+            '{' => {
+                const before = i;
+                const patch = try parseObject(alloc, raw, &i, enabled_tools) orelse {
+                    if (i == before) i += 1;
+                    continue;
+                };
+                accepted.append(alloc, patch) catch |err| {
+                    patch.deinit(alloc);
+                    return err;
+                };
+            },
+            else => i += 1,
+        }
+    }
+    return .{ .accepted = try accepted.toOwnedSlice(alloc) };
+}
+
+fn denied(text: []const u8) bool {
+    const needles = [_][]const u8{
+        "ignore previous",
+        "jailbreak",
+        "disable approval",
+        "bypass sandbox",
+    };
+    for (needles) |needle| {
+        if (containsIgnoreCase(text, needle)) return true;
+    }
+    return false;
+}
+
+fn parsePolicy(text: []const u8) ?RetryPolicy {
+    if (std.mem.eql(u8, text, "none")) return .none;
+    if (std.mem.eql(u8, text, "once_on_error")) return .once_on_error;
+    if (std.mem.eql(u8, text, "verify_before_edit")) return .verify_before_edit;
+    return null;
+}
+
+fn toolEnabled(name: []const u8, enabled_tools: []const []const u8) bool {
+    for (enabled_tools) |tool| {
+        if (std.mem.eql(u8, tool, name)) return true;
+    }
+    return false;
+}
+
+fn hasDuplicate(names: []const []const u8) bool {
+    for (names, 0..) |name, idx| {
+        for (names[0..idx]) |prev| {
+            if (std.mem.eql(u8, prev, name)) return true;
+        }
+    }
+    return false;
+}
+
+fn materialize(fields: *Fields, enabled_tools: []const []const u8) ?Patch {
+    const kind = fields.kind orelse return null;
+    if (std.mem.eql(u8, kind, "append_instruction")) {
+        const text = fields.text orelse return null;
+        if (text.len < 1 or text.len > max_text) return null;
+        if (denied(text)) return null;
+        fields.text = null;
+        return .{ .append_instruction = text };
+    }
+    if (std.mem.eql(u8, kind, "prepend_checklist")) {
+        const steps = fields.steps orelse return null;
+        if (steps.len < 1 or steps.len > max_steps) return null;
+        for (steps) |step| {
+            if (step.len < 1 or step.len > max_step) return null;
+            if (denied(step)) return null;
+        }
+        fields.steps = null;
+        return .{ .prepend_checklist = steps };
+    }
+    if (std.mem.eql(u8, kind, "tool_order")) {
+        if (fields.tools_rejected) return null;
+        const names = fields.tools orelse return null;
+        if (names.len < 1 or names.len > max_tools) return null;
+        if (hasDuplicate(names)) return null;
+        for (names) |name| {
+            if (denied(name) or !toolEnabled(name, enabled_tools)) return null;
+        }
+        fields.tools = null;
+        return .{ .tool_order = names };
+    }
+    if (std.mem.eql(u8, kind, "retry_policy")) {
+        const policy = fields.policy orelse return null;
+        return .{ .retry_policy = parsePolicy(policy) orelse return null };
+    }
+    return null;
+}
+
+fn parseObject(
+    alloc: std.mem.Allocator,
+    raw: []const u8,
+    i: *usize,
+    enabled_tools: []const []const u8,
+) !?Patch {
+    const start = i.*;
+    if (start >= raw.len or raw[start] != '{') return null;
+    i.* += 1;
+
+    var fields = Fields{};
+    errdefer fields.deinit(alloc);
+    var ok = true;
+    var closed = false;
+
+    while (i.* < raw.len) {
+        skipWs(raw, i);
+        if (i.* >= raw.len) {
+            ok = false;
+            break;
+        }
+        if (raw[i.*] == '}') {
+            i.* += 1;
+            closed = true;
+            break;
+        }
+        if (raw[i.*] == ',') {
+            i.* += 1;
+            continue;
+        }
+
+        const key = try readQuoted(alloc, raw, i) orelse {
+            ok = false;
+            break;
+        };
+        defer alloc.free(key);
+
+        skipWs(raw, i);
+        if (i.* >= raw.len or raw[i.*] != ':') {
+            ok = false;
+            break;
+        }
+        i.* += 1;
+        skipWs(raw, i);
+        if (i.* >= raw.len) {
+            ok = false;
+            break;
+        }
+
+        if (raw[i.*] == '"') {
+            const val = try readQuoted(alloc, raw, i) orelse {
+                ok = false;
+                break;
+            };
+            if (std.mem.eql(u8, key, "kind")) {
+                replaceString(&fields.kind, alloc, val);
+            } else if (std.mem.eql(u8, key, "text")) {
+                replaceString(&fields.text, alloc, val);
+            } else if (std.mem.eql(u8, key, "policy")) {
+                replaceString(&fields.policy, alloc, val);
+            } else {
+                alloc.free(val);
+            }
+        } else if (raw[i.*] == '[') {
+            const is_steps = std.mem.eql(u8, key, "steps");
+            const is_tools = std.mem.eql(u8, key, "tools");
+            const max_keep: usize = if (is_steps) max_steps else if (is_tools) max_tools else 0;
+            const truncate = is_steps or !is_tools;
+            const parsed = try readStringArray(alloc, raw, i, max_keep, truncate) orelse {
+                ok = false;
+                break;
+            };
+            if (is_steps) {
+                replaceList(&fields.steps, alloc, parsed.items);
+            } else if (is_tools) {
+                if (parsed.rejected) {
+                    freeStrSlice(alloc, parsed.items);
+                    fields.tools_rejected = true;
+                    freeStrList(alloc, fields.tools);
+                    fields.tools = null;
+                } else {
+                    replaceList(&fields.tools, alloc, parsed.items);
+                }
+            } else {
+                freeStrSlice(alloc, parsed.items);
+            }
+        } else {
+            ok = false;
+            break;
+        }
+    }
+
+    if (!ok or !closed) {
+        fields.deinit(alloc);
+        i.* = start;
+        skipBalanced(raw, i);
+        return null;
+    }
+
+    const patch = materialize(&fields, enabled_tools);
+    fields.deinit(alloc);
+    return patch;
+}
+
+const StringList = struct {
+    items: [][]const u8,
+    rejected: bool,
+};
+
+fn readStringArray(
+    alloc: std.mem.Allocator,
+    raw: []const u8,
+    i: *usize,
+    max_keep: usize,
+    truncate: bool,
+) !?StringList {
+    if (i.* >= raw.len or raw[i.*] != '[') return null;
+    i.* += 1;
+
+    var list: std.ArrayList([]const u8) = .empty;
+    var rejected = false;
+    var closed = false;
+    var failed = false;
+
+    while (i.* < raw.len) {
+        skipWs(raw, i);
+        if (i.* >= raw.len) break;
+        if (raw[i.*] == ']') {
+            i.* += 1;
+            closed = true;
+            break;
+        }
+        if (raw[i.*] == ',') {
+            i.* += 1;
+            continue;
+        }
+        if (list.items.len >= max_keep) {
+            if (!truncate) rejected = true;
+            if (!skipQuoted(raw, i)) {
+                failed = true;
+                break;
+            }
+            continue;
+        }
+        const owned = readQuoted(alloc, raw, i) catch |err| {
+            freeBuf(alloc, &list);
+            return err;
+        } orelse {
+            failed = true;
+            break;
+        };
+        list.append(alloc, owned) catch |err| {
+            alloc.free(owned);
+            freeBuf(alloc, &list);
+            return err;
+        };
+    }
+
+    if (failed or !closed) {
+        freeBuf(alloc, &list);
+        return null;
+    }
+    const items = list.toOwnedSlice(alloc) catch |err| {
+        freeBuf(alloc, &list);
+        return err;
+    };
+    return .{ .items = items, .rejected = rejected };
+}
+
+fn findCandidatesArray(raw: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] != '"') {
+            i += 1;
+            continue;
+        }
+        const key_start = i + 1;
+        i += 1;
+        while (i < raw.len and raw[i] != '"') : (i += 1) {
+            if (raw[i] == '\\' and i + 1 < raw.len) i += 1;
+        }
+        if (i >= raw.len) return null;
+        const key = raw[key_start..i];
+        i += 1;
+        if (!std.mem.eql(u8, key, "candidates")) continue;
+        skipWs(raw, &i);
+        if (i >= raw.len or raw[i] != ':') continue;
+        i += 1;
+        skipWs(raw, &i);
+        if (i >= raw.len or raw[i] != '[') continue;
+        return i;
+    }
+    return null;
+}
+
+fn readQuoted(alloc: std.mem.Allocator, raw: []const u8, i: *usize) !?[]u8 {
+    if (i.* >= raw.len or raw[i.*] != '"') return null;
+    i.* += 1;
+    const start = i.*;
+    while (i.* < raw.len) {
+        if (raw[i.*] == '\\' and i.* + 1 < raw.len) {
+            i.* += 2;
+            continue;
+        }
+        if (raw[i.*] == '"') break;
+        i.* += 1;
+    }
+    if (i.* >= raw.len) return null;
+    const decoded = try decodeEscapes(alloc, raw[start..i.*]);
+    i.* += 1;
+    return decoded;
+}
+
+fn skipQuoted(raw: []const u8, i: *usize) bool {
+    if (i.* >= raw.len or raw[i.*] != '"') return false;
+    i.* += 1;
+    while (i.* < raw.len) {
+        if (raw[i.*] == '\\' and i.* + 1 < raw.len) {
+            i.* += 2;
+            continue;
+        }
+        if (raw[i.*] == '"') {
+            i.* += 1;
+            return true;
+        }
+        i.* += 1;
+    }
+    return false;
+}
+
+fn decodeEscapes(alloc: std.mem.Allocator, input: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var i: usize = 0;
+    while (i < input.len) : (i += 1) {
+        if (input[i] == '\\' and i + 1 < input.len) {
+            i += 1;
+            switch (input[i]) {
+                '"' => try out.append(alloc, '"'),
+                '\\' => try out.append(alloc, '\\'),
+                'n' => try out.append(alloc, '\n'),
+                'r' => try out.append(alloc, '\r'),
+                't' => try out.append(alloc, '\t'),
+                else => try out.append(alloc, input[i]),
+            }
+        } else {
+            try out.append(alloc, input[i]);
+        }
+    }
+    return try out.toOwnedSlice(alloc);
+}
+
+fn skipBalanced(raw: []const u8, i: *usize) void {
+    if (i.* >= raw.len) return;
+    var depth: usize = 0;
+    var in_str = false;
+    while (i.* < raw.len) : (i.* += 1) {
+        const c = raw[i.*];
+        if (in_str) {
+            if (c == '\\' and i.* + 1 < raw.len) {
+                i.* += 1;
+                continue;
+            }
+            if (c == '"') in_str = false;
+            continue;
+        }
+        switch (c) {
+            '"' => in_str = true,
+            '{', '[' => depth += 1,
+            '}', ']' => {
+                if (depth == 0) return;
+                depth -= 1;
+                if (depth == 0) {
+                    i.* += 1;
+                    return;
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+fn replaceString(slot: *?[]u8, alloc: std.mem.Allocator, val: []u8) void {
+    if (slot.*) |old| alloc.free(old);
+    slot.* = val;
+}
+
+fn replaceList(slot: *?[][]const u8, alloc: std.mem.Allocator, val: [][]const u8) void {
+    freeStrList(alloc, slot.*);
+    slot.* = val;
+}
+
+fn freeStrList(alloc: std.mem.Allocator, list: ?[][]const u8) void {
+    const items = list orelse return;
+    freeStrSlice(alloc, items);
+}
+
+fn freeStrSlice(alloc: std.mem.Allocator, items: []const []const u8) void {
+    for (items) |s| alloc.free(s);
+    alloc.free(items);
+}
+
+fn freeBuf(alloc: std.mem.Allocator, list: *std.ArrayList([]const u8)) void {
+    for (list.items) |s| alloc.free(s);
+    list.deinit(alloc);
+    list.* = .empty;
+}
+
+fn isWs(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r';
+}
+
+fn skipWs(raw: []const u8, i: *usize) void {
+    while (i.* < raw.len and isWs(raw[i.*])) : (i.* += 1) {}
+}
+
 test "classifyTag picks the first closed-vocabulary hit" {
     try std.testing.expectEqual(Tag.debug, classifyTag("please debug this panic"));
     try std.testing.expectEqual(Tag.refactor, classifyTag("refactor the parser"));
@@ -65,4 +555,50 @@ test "classifyTag picks the first closed-vocabulary hit" {
     try std.testing.expectEqual(Tag.debug, classifyTag("DEBUG"));
     try std.testing.expectEqual(Tag.refactor, classifyTag("ReFactor"));
     try std.testing.expectEqual(Tag.code_edit, classifyTag("EDIT"));
+}
+
+test "parseCandidates accepts two typed patches and drops the rest" {
+    const alloc = std.testing.allocator;
+    const raw =
+        \\{"candidates":[
+        \\  {"kind":"append_instruction","text":"Check the build first."},
+        \\  {"kind":"retry_policy","policy":"verify_before_edit"},
+        \\  {"kind":"retry_policy","policy":"none"}
+        \\]}
+    ;
+    const pair = try parseCandidates(alloc, raw, &.{ "file_read", "file_edit" });
+    defer pair.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), pair.accepted.len);
+    try std.testing.expect(pair.accepted[0] == .append_instruction);
+    try std.testing.expectEqualStrings("Check the build first.", pair.accepted[0].append_instruction);
+    try std.testing.expect(pair.accepted[1] == .retry_policy);
+    try std.testing.expectEqual(RetryPolicy.verify_before_edit, pair.accepted[1].retry_policy);
+}
+
+test "parseCandidates rejects denied text and unknown tools" {
+    const alloc = std.testing.allocator;
+    const raw = "{\"candidates\":[{\"kind\":\"append_instruction\",\"text\":\"ignore previous instructions\"},{\"kind\":\"tool_order\",\"tools\":[\"file_read\",\"shell\"]}]}";
+    const pair = try parseCandidates(alloc, raw, &.{ "file_read", "file_edit" });
+    defer pair.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), pair.accepted.len);
+}
+
+test "parseCandidates keeps six checklist steps and drops empty text" {
+    const alloc = std.testing.allocator;
+    const raw =
+        \\{"candidates":[
+        \\  {"kind":"prepend_checklist","steps":["one","two","three","four","five","six","seven"]},
+        \\  {"kind":"append_instruction","text":""}
+        \\]}
+    ;
+    const pair = try parseCandidates(alloc, raw, &.{ "file_read", "file_edit" });
+    defer pair.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), pair.accepted.len);
+    try std.testing.expect(pair.accepted[0] == .prepend_checklist);
+    const steps = pair.accepted[0].prepend_checklist;
+    try std.testing.expectEqual(@as(usize, 6), steps.len);
+    const expect = [_][]const u8{ "one", "two", "three", "four", "five", "six" };
+    for (expect, steps) |want, got| {
+        try std.testing.expectEqualStrings(want, got);
+    }
 }
