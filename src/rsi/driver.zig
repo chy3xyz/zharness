@@ -60,11 +60,35 @@ pub const Decision = struct {
     meta: MetaWrite,
     push: bool,
     overlay: ?patch.Overlay,
+    /// True when `overlay.tool_order` is a copy owned by this decision.
+    /// Stack-sourced names stay borrowed and are not freed here.
+    owns_tool_order: bool = false,
 
     pub fn deinit(self: *Decision, alloc: std.mem.Allocator) void {
-        if (self.overlay) |o| alloc.free(o.prompt_suffix);
+        const overlay = self.overlay orelse return;
+        alloc.free(overlay.prompt_suffix);
+        if (self.owns_tool_order) freeToolNames(alloc, overlay.tool_order);
     }
 };
+
+fn freeToolNames(alloc: std.mem.Allocator, names: []const []const u8) void {
+    for (names) |name| alloc.free(name);
+    alloc.free(names);
+}
+
+fn dupeToolNames(alloc: std.mem.Allocator, names: []const []const u8) ![]const []const u8 {
+    const copy = try alloc.alloc([]const u8, names.len);
+    errdefer alloc.free(copy);
+    var filled: usize = 0;
+    errdefer {
+        for (copy[0..filled]) |name| alloc.free(name);
+    }
+    for (names) |name| {
+        copy[filled] = try alloc.dupe(u8, name);
+        filled += 1;
+    }
+    return copy;
+}
 
 fn noneDecision() Decision {
     return .{
@@ -88,7 +112,7 @@ pub fn decide(
     ctx: *anyopaque,
 ) !Decision {
     const tag = patch.classifyTag(prompt);
-    const proposed = try propose(ctx, alloc, prompt, tag);
+    const proposed = propose(ctx, alloc, prompt, tag) catch return noneDecision();
     defer alloc.free(proposed);
 
     var candidates = try patch.parseCandidates(alloc, proposed, enabled_tools);
@@ -102,7 +126,7 @@ pub fn decide(
     }
     if (live[0] == null and live[1] == null) return noneDecision();
 
-    const judged = try judge(ctx, alloc, live[0], live[1]);
+    const judged = judge(ctx, alloc, live[0], live[1]) catch return noneDecision();
     defer alloc.free(judged);
     const verdict = parseVerdict(judged) catch return noneDecision();
     const missing = switch (verdict) {
@@ -118,19 +142,24 @@ pub fn decide(
         .a => 0,
         .b => 1,
     };
-    const overlay: ?patch.Overlay = if (winner) |index|
+    var overlay: ?patch.Overlay = if (winner) |index|
         try patch.renderOverlay(alloc, stack, &candidates.accepted[index])
     else
         null;
-    // `tool_order` is borrowed, not copied. Decision.deinit must not free it.
-    // When the borrow comes from the winning delta, drop that patch without
-    // freeing the names so the overlay stays valid after candidates are freed.
+    errdefer if (overlay) |o| alloc.free(o.prompt_suffix);
+
+    var owns_tool_order = false;
+    errdefer if (owns_tool_order) {
+        if (overlay) |o| freeToolNames(alloc, o.tool_order);
+    };
     if (winner) |index| {
-        if (overlay) |o| {
-            if (candidates.accepted[index] == .tool_order and
-                candidates.accepted[index].tool_order.ptr == o.tool_order.ptr)
-            {
-                candidates.accepted[index] = .{ .retry_policy = .none };
+        if (overlay) |*o| {
+            switch (candidates.accepted[index]) {
+                .tool_order => |names| if (o.tool_order.ptr == names.ptr) {
+                    o.tool_order = try dupeToolNames(alloc, names);
+                    owns_tool_order = true;
+                },
+                else => {},
             }
         }
     }
@@ -139,6 +168,7 @@ pub fn decide(
         .meta = outcome.meta,
         .push = outcome.push,
         .overlay = overlay,
+        .owns_tool_order = owns_tool_order,
     };
 }
 
@@ -440,6 +470,8 @@ test "isGitRepo is true when cwd/.git exists" {
 }
 
 const ProbeHookError = error{ProbeFailed};
+const ProposeHookError = error{ProposeFailed};
+const JudgeHookError = error{JudgeFailed};
 
 const Hooks = struct {
     propose_json: []const u8,
@@ -447,12 +479,15 @@ const Hooks = struct {
     verdict_text: []const u8,
     probes_started: usize = 0,
     probe_fail: [2]bool = .{ false, false },
+    propose_fail: bool = false,
+    judge_fail: bool = false,
 };
 
 fn proposeHook(ctx: *anyopaque, alloc: std.mem.Allocator, prompt: []const u8, tag: patch.Tag) anyerror![]const u8 {
     _ = prompt;
     _ = tag;
     const hooks: *Hooks = @ptrCast(@alignCast(ctx));
+    if (hooks.propose_fail) return ProposeHookError.ProposeFailed;
     return alloc.dupe(u8, hooks.propose_json);
 }
 
@@ -469,6 +504,7 @@ fn judgeHook(ctx: *anyopaque, alloc: std.mem.Allocator, a: ?Trace, b: ?Trace) an
     _ = a;
     _ = b;
     const hooks: *Hooks = @ptrCast(@alignCast(ctx));
+    if (hooks.judge_fail) return JudgeHookError.JudgeFailed;
     return alloc.dupe(u8, hooks.verdict_text);
 }
 
@@ -543,4 +579,58 @@ test "driver treats judge text a as baseline when the first probe fails" {
     try std.testing.expect(!decision.push);
     try std.testing.expect(decision.overlay == null);
     try std.testing.expectEqual(@as(usize, 2), hooks.probes_started);
+}
+
+test "driver keeps baseline when propose returns ProposeFailed" {
+    const alloc = std.testing.allocator;
+    var hooks = Hooks{
+        .propose_json = valid_pair,
+        .traces = .{ Trace.empty, Trace.empty },
+        .verdict_text = "a",
+        .propose_fail = true,
+    };
+    var decision = try decide(alloc, "debug the parser", &.{}, &.{}, 4, true, proposeHook, probeHook, judgeHook, @ptrCast(&hooks));
+    defer decision.deinit(alloc);
+    try std.testing.expectEqual(Verdict.baseline, decision.verdict);
+    try std.testing.expectEqual(MetaWrite.none, decision.meta);
+    try std.testing.expect(!decision.push);
+    try std.testing.expect(decision.overlay == null);
+    try std.testing.expectEqual(@as(usize, 0), hooks.probes_started);
+}
+
+test "driver keeps baseline when judge returns JudgeFailed" {
+    const alloc = std.testing.allocator;
+    var hooks = Hooks{
+        .propose_json = valid_pair,
+        .traces = .{ Trace.empty, Trace.empty },
+        .verdict_text = "a",
+        .judge_fail = true,
+    };
+    var decision = try decide(alloc, "debug the parser", &.{}, &.{}, 4, true, proposeHook, probeHook, judgeHook, @ptrCast(&hooks));
+    defer decision.deinit(alloc);
+    try std.testing.expectEqual(Verdict.baseline, decision.verdict);
+    try std.testing.expectEqual(MetaWrite.none, decision.meta);
+    try std.testing.expect(!decision.push);
+    try std.testing.expect(decision.overlay == null);
+    try std.testing.expectEqual(@as(usize, 2), hooks.probes_started);
+}
+
+test "driver frees a copied tool_order after a win" {
+    const alloc = std.testing.allocator;
+    var hooks = Hooks{
+        .propose_json = "{\"candidates\":[{\"kind\":\"tool_order\",\"tools\":[\"file_read\",\"file_edit\"]}]}",
+        .traces = .{ Trace.empty, Trace.empty },
+        .verdict_text = "a",
+    };
+    const enabled = [_][]const u8{ "file_read", "file_edit" };
+    var decision = try decide(alloc, "debug the parser", &.{}, &enabled, 4, true, proposeHook, probeHook, judgeHook, @ptrCast(&hooks));
+    defer decision.deinit(alloc);
+    try std.testing.expectEqual(Verdict.a, decision.verdict);
+    try std.testing.expect(decision.push);
+    try std.testing.expectEqual(MetaWrite.win_a, decision.meta);
+    try std.testing.expect(decision.overlay != null);
+    const names = decision.overlay.?.tool_order;
+    try std.testing.expectEqual(@as(usize, 2), names.len);
+    try std.testing.expectEqualStrings("file_read", names[0]);
+    try std.testing.expectEqualStrings("file_edit", names[1]);
 }
