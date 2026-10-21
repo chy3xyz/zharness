@@ -27,6 +27,9 @@ pub const ToolDefinition = struct {
 pub const ToolRegistry = struct {
     alloc: std.mem.Allocator,
     tools: std.StringHashMap(ToolDefinition),
+    /// Names emitted first by `buildToolsJson`. Empty keeps hashmap order.
+    /// `get` does not read this field.
+    present_order: []const []const u8 = &.{},
 
     pub fn init(alloc: std.mem.Allocator) !ToolRegistry {
         return .{
@@ -91,23 +94,51 @@ pub const ToolRegistry = struct {
     pub fn buildToolsJson(self: *const ToolRegistry, alloc: std.mem.Allocator) ![]const u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(alloc);
-        var it = self.tools.iterator();
         var first = true;
+        var emitted: [32][]const u8 = undefined;
+        var emitted_len: usize = 0;
+
+        if (self.present_order.len > 0) {
+            for (self.present_order) |name| {
+                if (emitted_len == emitted.len) break;
+                const def = self.get(name) orelse continue;
+                if (nameWasEmitted(emitted[0..emitted_len], def.name)) continue;
+                if (!first) try out.append(alloc, ',');
+                first = false;
+                try appendToolDef(alloc, &out, def);
+                emitted[emitted_len] = def.name;
+                emitted_len += 1;
+            }
+        }
+
+        var it = self.tools.iterator();
         while (it.next()) |entry| {
             const def = entry.value_ptr.*;
+            if (nameWasEmitted(emitted[0..emitted_len], def.name)) continue;
             if (!first) try out.append(alloc, ',');
             first = false;
-            try out.appendSlice(alloc, "{\"type\":\"function\",\"function\":{\"name\":\"");
-            try out.appendSlice(alloc, def.name);
-            try out.appendSlice(alloc, "\",\"description\":\"");
-            try escapeJson(alloc, def.description, &out);
-            try out.appendSlice(alloc, "\",\"parameters\":");
-            try out.appendSlice(alloc, def.parameters_json);
-            try out.appendSlice(alloc, "}}");
+            try appendToolDef(alloc, &out, def);
         }
         return out.toOwnedSlice(alloc);
     }
 };
+
+fn nameWasEmitted(emitted: []const []const u8, name: []const u8) bool {
+    for (emitted) |seen| {
+        if (std.mem.eql(u8, seen, name)) return true;
+    }
+    return false;
+}
+
+fn appendToolDef(alloc: std.mem.Allocator, out: *std.ArrayList(u8), def: ToolDefinition) !void {
+    try out.appendSlice(alloc, "{\"type\":\"function\",\"function\":{\"name\":\"");
+    try out.appendSlice(alloc, def.name);
+    try out.appendSlice(alloc, "\",\"description\":\"");
+    try escapeJson(alloc, def.description, out);
+    try out.appendSlice(alloc, "\",\"parameters\":");
+    try out.appendSlice(alloc, def.parameters_json);
+    try out.appendSlice(alloc, "}}");
+}
 
 fn escapeJson(alloc: std.mem.Allocator, input: []const u8, out: *std.ArrayList(u8)) !void {
     for (input) |c| {
@@ -205,4 +236,19 @@ pub fn registerBuiltins(reg: *ToolRegistry) !void {
         \\{"type":"object","properties":{"message":{"type":"string","description":"Commit message"}},"required":["message"]}
         ,
     });
+}
+
+test "buildToolsJson emits present_order names first" {
+    const alloc = std.testing.allocator;
+    var reg = try ToolRegistry.init(alloc);
+    defer reg.deinit();
+    try reg.register(.{ .name = "file_read", .description = "r", .category = .general, .parameters_json = "{}" });
+    try reg.register(.{ .name = "file_edit", .description = "e", .category = .general, .parameters_json = "{}" });
+    const order = [_][]const u8{ "file_edit", "missing" };
+    reg.present_order = &order;
+    const json = try reg.buildToolsJson(alloc);
+    defer alloc.free(json);
+    const edit_at = std.mem.indexOf(u8, json, "file_edit").?;
+    const read_at = std.mem.indexOf(u8, json, "file_read").?;
+    try std.testing.expect(edit_at < read_at);
 }
