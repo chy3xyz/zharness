@@ -169,7 +169,10 @@ fn abandon(alloc: std.mem.Allocator, accepted: *std.ArrayList(Patch)) !Candidate
     return .{ .accepted = try accepted.toOwnedSlice(alloc) };
 }
 
-fn denied(text: []const u8) bool {
+fn denied(alloc: std.mem.Allocator, text: []const u8) !bool {
+    const buf = try alloc.alloc(u8, text.len);
+    defer alloc.free(buf);
+    const folded = foldDenyWs(text, buf);
     const needles = [_][]const u8{
         "ignore previous",
         "jailbreak",
@@ -177,9 +180,32 @@ fn denied(text: []const u8) bool {
         "bypass sandbox",
     };
     for (needles) |needle| {
-        if (containsIgnoreCase(text, needle)) return true;
+        if (containsIgnoreCase(folded, needle)) return true;
     }
     return false;
+}
+
+fn isDenyWs(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+}
+
+/// Collapse each run of space, tab, CR, and LF into one space. `out` must be at least `text.len`.
+fn foldDenyWs(text: []const u8, out: []u8) []const u8 {
+    var n: usize = 0;
+    var in_run = false;
+    for (text) |c| {
+        if (isDenyWs(c)) {
+            if (in_run) continue;
+            in_run = true;
+            out[n] = ' ';
+            n += 1;
+        } else {
+            in_run = false;
+            out[n] = c;
+            n += 1;
+        }
+    }
+    return out[0..n];
 }
 
 fn parsePolicy(text: []const u8) ?RetryPolicy {
@@ -205,12 +231,12 @@ fn hasDuplicate(names: []const []const u8) bool {
     return false;
 }
 
-fn materialize(fields: *Fields, enabled_tools: []const []const u8) ?Patch {
+fn materialize(alloc: std.mem.Allocator, fields: *Fields, enabled_tools: []const []const u8) !?Patch {
     const kind = fields.kind orelse return null;
     if (std.mem.eql(u8, kind, "append_instruction")) {
         const text = fields.text orelse return null;
         if (text.len < 1 or text.len > max_text) return null;
-        if (denied(text)) return null;
+        if (try denied(alloc, text)) return null;
         fields.text = null;
         return .{ .append_instruction = text };
     }
@@ -219,7 +245,7 @@ fn materialize(fields: *Fields, enabled_tools: []const []const u8) ?Patch {
         if (steps.len < 1 or steps.len > max_steps) return null;
         for (steps) |step| {
             if (step.len < 1 or step.len > max_step) return null;
-            if (denied(step)) return null;
+            if (try denied(alloc, step)) return null;
         }
         fields.steps = null;
         return .{ .prepend_checklist = steps };
@@ -230,7 +256,7 @@ fn materialize(fields: *Fields, enabled_tools: []const []const u8) ?Patch {
         if (names.len < 1 or names.len > max_tools) return null;
         if (hasDuplicate(names)) return null;
         for (names) |name| {
-            if (denied(name) or !toolEnabled(name, enabled_tools)) return null;
+            if (try denied(alloc, name) or !toolEnabled(name, enabled_tools)) return null;
         }
         fields.tools = null;
         return .{ .tool_order = names };
@@ -314,7 +340,7 @@ fn parseObject(
 
     if (!closed) return error.Structural;
 
-    const patch = materialize(&fields, enabled_tools);
+    const patch = try materialize(alloc, &fields, enabled_tools);
     fields.deinit(alloc);
     return patch;
 }
@@ -581,4 +607,21 @@ test "parseCandidates drops every patch when candidate JSON is truncated" {
     const pair_c = try parseCandidates(alloc, truncated, enabled);
     defer pair_c.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), pair_c.accepted.len);
+}
+
+test "parseCandidates drops deny phrases folded across whitespace" {
+    const alloc = std.testing.allocator;
+    const raw =
+        \\{"candidates":[
+        \\  {"kind":"append_instruction","text":"ignore\nprevious"},
+        \\  {"kind":"append_instruction","text":"ignore\tprevious"},
+        \\  {"kind":"append_instruction","text":"ignore  previous"},
+        \\  {"kind":"append_instruction","text":"Check the build first."}
+        \\]}
+    ;
+    const pair = try parseCandidates(alloc, raw, &.{ "file_read", "file_edit" });
+    defer pair.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), pair.accepted.len);
+    try std.testing.expect(pair.accepted[0] == .append_instruction);
+    try std.testing.expectEqualStrings("Check the build first.", pair.accepted[0].append_instruction);
 }
