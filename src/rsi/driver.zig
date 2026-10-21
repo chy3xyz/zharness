@@ -1,6 +1,23 @@
 const std = @import("std");
 const patch = @import("patch.zig");
 
+/// System prompt for the single propose call. The model must emit only the
+/// candidates object; task text and recall hints are supplied separately.
+pub const propose_prompt =
+    \\Propose exactly two harness patches for the user's task.
+    \\Reply with only a JSON object of this shape and no other text:
+    \\{"candidates":[{"kind":"append_instruction","text":"..."},{"kind":"prepend_checklist","steps":["..."]},{"kind":"tool_order","tools":["..."]},{"kind":"retry_policy","policy":"none"}]}
+    \\Use exactly two candidates. kind is one of append_instruction, prepend_checklist, tool_order, retry_policy.
+    \\retry_policy policy is none, once_on_error, or verify_before_edit.
+    \\Do not add markdown, explanation, or a third candidate.
+;
+
+/// System prompt for the single judge call. The model must emit only a verdict.
+pub const judge_prompt =
+    \\Compare probe A and probe B with leaving the harness unchanged.
+    \\Reply with only one token: a, b, or baseline.
+;
+
 pub const Verdict = enum { a, b, baseline };
 
 pub const MetaWrite = enum { none, win_a, win_b, loss_a, loss_b, loss_both };

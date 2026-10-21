@@ -68,6 +68,9 @@ const plan_frames = @import("server/apiproxy/plan_frames.zig");
 const jobs_rpc = @import("server/apiproxy/jobs_rpc.zig");
 const subagents_rpc = @import("server/apiproxy/subagents_rpc.zig");
 const search_rpc = @import("server/apiproxy/search_rpc.zig");
+const rsi_patch = @import("rsi/patch.zig");
+const rsi_store = @import("rsi/store.zig");
+const rsi_driver = @import("rsi/driver.zig");
 
 const SYSTEM_PROMPT =
     \\You are zharness, a coding agent running inside a workspace. You help the user by
@@ -825,6 +828,7 @@ fn optsFromFlags(alloc: std.mem.Allocator, flags: *const cli_flags.SubFlags) !Lo
         for (0..flags.mcp_count) |i| cmds[i] = flags.mcp_cmds[i].?;
         lopts.mcp_cmds = cmds;
     }
+    lopts.rsi = flags.rsi;
     return lopts;
 }
 
@@ -2319,6 +2323,7 @@ fn printUsage() void {
         \\  --model X        Override the model
         \\  --provider Y     deepseek | openai-compat | anthropic | ollama
         \\  --no-stream      Disable streaming
+        \\  --rsi            One contrastive harness pass before the task (k=1, two candidates)
         \\  --session ID     Resume/save a named session (.zharness/sessions/)
         \\  --preset NAME    standard | minimal | ptc | creative
         \\  --sandbox MODE   native | process | none (shell policy + env allowlist)
@@ -2444,6 +2449,12 @@ pub const LoopOpts = struct {
     /// workspace directory). Storage (transcripts/checkpoints/logs) stays at
     /// cfg.cwd regardless; only AgentLoop/spawn/run_code/persona see this.
     exec_cwd: ?[]const u8 = null,
+    /// Opt-in contrastive harness pass. Only `zh run` sets this.
+    rsi: bool = false,
+    /// Appended to the system prompt for this loop (RSI overlay). Empty skips.
+    prompt_suffix: []const u8 = "",
+    /// Tool JSON presentation order. Empty keeps registry order.
+    tool_order: []const []const u8 = &.{},
 };
 
 fn buildLoop(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts) !Built {
@@ -2457,6 +2468,7 @@ fn buildLoop(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts) !Bui
     errdefer alloc.destroy(tools);
     tools.* = try tool_reg.ToolRegistry.init(alloc);
     errdefer tools.deinit();
+    tools.present_order = opts.tool_order;
     try tool_reg.registerBuiltins(tools);
 
     // ── skills: workspace `skills/` first, then ~/.zharness/skills ────────
@@ -2846,6 +2858,12 @@ fn buildLoop(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts) !Bui
         system_prompt = augmented;
     }
 
+    if (opts.prompt_suffix.len > 0) {
+        const augmented = try std.fmt.allocPrint(alloc, "{s}\n\n{s}", .{ system_prompt, opts.prompt_suffix });
+        if (system_prompt.ptr != SYSTEM_PROMPT.ptr) alloc.free(system_prompt);
+        system_prompt = augmented;
+    }
+
     const acfg = try alloc.create(agent.AgentConfig);
     errdefer alloc.destroy(acfg);
     acfg.* = .{
@@ -2974,9 +2992,443 @@ fn agentRunOnce(
 }
 
 fn runTask(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts, prompt: []const u8, session_id: ?[]const u8) !void {
+    if (!opts.rsi) {
+        try runBaseline(alloc, cfg, opts, prompt, session_id);
+        return;
+    }
+    // No HOME: skip the harness pass and run the task unchanged.
+    const home = homeDir() orelse {
+        try runBaseline(alloc, cfg, opts, prompt, session_id);
+        return;
+    };
+    try runTaskRsi(alloc, cfg, opts, prompt, session_id, home);
+}
+
+fn runBaseline(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts, prompt: []const u8, session_id: ?[]const u8) !void {
     const answer = try agentRunOnce(alloc, cfg, opts, prompt, session_id);
     defer alloc.free(answer);
     // onEvent already printed the final answer; trailing newline for `run`.
+    if (session_id) |sid| {
+        std.debug.print("\nsession saved: {s}/.zharness/sessions/{s}.json\n", .{ cfg.cwd, sid });
+    }
+    std.debug.print("\n", .{});
+}
+
+const rsi_copy_cap: usize = 16 * 1024 * 1024;
+
+var rsi_probe_seq = std.atomic.Value(u32).init(0);
+
+const RsiRun = struct {
+    cfg: *config.Config,
+    opts: LoopOpts,
+    io: std.Io,
+    client: *model.ChatClient,
+    prompt: []const u8,
+    run_cwd: []const u8,
+    stack: []const rsi_patch.Patch,
+    hints: []const rsi_store.Hint,
+    enabled: []const []const u8,
+    pair: ?rsi_patch.CandidatePair = null,
+    answers: std.ArrayList([]const u8) = .empty,
+};
+
+const PatchSig = struct {
+    kind: []const u8,
+    sig: []const u8,
+    owned: ?[]u8 = null,
+
+    fn deinit(self: PatchSig, alloc: std.mem.Allocator) void {
+        if (self.owned) |s| alloc.free(s);
+    }
+};
+
+fn rsiLog(what: []const u8, err: anyerror) void {
+    std.debug.print("rsi: {s}: {s}\n", .{ what, @errorName(err) });
+}
+
+fn patchSignature(alloc: std.mem.Allocator, candidate: rsi_patch.Patch) !PatchSig {
+    switch (candidate) {
+        .retry_policy => |policy| return .{
+            .kind = "retry_policy",
+            .sig = @tagName(policy),
+        },
+        .tool_order => |names| {
+            var buf: std.ArrayList(u8) = .empty;
+            errdefer buf.deinit(alloc);
+            for (names, 0..) |name, i| {
+                if (i != 0) try buf.append(alloc, ',');
+                try buf.appendSlice(alloc, name);
+            }
+            const owned = try buf.toOwnedSlice(alloc);
+            return .{ .kind = "tool_order", .sig = owned, .owned = owned };
+        },
+        .append_instruction => |text| return .{
+            .kind = "append_instruction",
+            .sig = text[0..@min(text.len, 80)],
+        },
+        .prepend_checklist => |steps| {
+            var buf: std.ArrayList(u8) = .empty;
+            errdefer buf.deinit(alloc);
+            for (steps, 0..) |step, i| {
+                if (i != 0) try buf.append(alloc, ' ');
+                try buf.appendSlice(alloc, step);
+            }
+            const full = try buf.toOwnedSlice(alloc);
+            if (full.len <= 80) return .{ .kind = "prepend_checklist", .sig = full, .owned = full };
+            const cut = try alloc.dupe(u8, full[0..80]);
+            alloc.free(full);
+            return .{ .kind = "prepend_checklist", .sig = cut, .owned = cut };
+        },
+    }
+}
+
+fn rsiAppend(
+    meta: *rsi_store.MetaStore,
+    io: std.Io,
+    tag: rsi_patch.Tag,
+    sig: PatchSig,
+    outcome: rsi_store.Outcome,
+) void {
+    meta.append(io, .{
+        .tag = tag,
+        .kind = sig.kind,
+        .sig = sig.sig,
+        .outcome = outcome,
+    }) catch |e| rsiLog("meta append", e);
+}
+
+fn rsiWriteLast(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    cwd: []const u8,
+    tag: rsi_patch.Tag,
+    candidate: rsi_patch.Patch,
+    stable: bool,
+) void {
+    var sig = patchSignature(alloc, candidate) catch |e| {
+        rsiLog("signature", e);
+        return;
+    };
+    defer sig.deinit(alloc);
+    rsi_store.writeLast(io, cwd, .{
+        .tag = tag,
+        .kind = sig.kind,
+        .sig = sig.sig,
+        .stable = stable,
+    }) catch |e| rsiLog("last.json", e);
+}
+
+fn runArgv(io: std.Io, cwd_path: []const u8, argv: []const []const u8) bool {
+    var child = std.process.spawn(io, .{
+        .argv = argv,
+        .cwd = .{ .path = cwd_path },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return false;
+    const term = child.wait(io) catch {
+        child.kill(io);
+        return false;
+    };
+    return term.success();
+}
+
+fn removeIsolate(io: std.Io, repo_cwd: []const u8, dest: []const u8, was_worktree: bool) void {
+    if (was_worktree) {
+        const argv = [_][]const u8{ "git", "worktree", "remove", "--force", dest };
+        _ = runArgv(io, repo_cwd, &argv);
+    }
+    const slash = std.mem.lastIndexOfScalar(u8, dest, '/') orelse return;
+    var parent = std.Io.Dir.openDir(std.Io.Dir.cwd(), io, dest[0..slash], .{}) catch return;
+    defer parent.close(io);
+    std.Io.Dir.deleteTree(parent, io, dest[slash + 1 ..]) catch {};
+}
+
+fn rsiAllowTools(alloc: std.mem.Allocator, opts: LoopOpts) !struct {
+    reg: tool_reg.ToolRegistry,
+    names: [][]const u8,
+} {
+    var reg = try tool_reg.ToolRegistry.init(alloc);
+    errdefer reg.deinit();
+    try tool_reg.registerBuiltins(&reg);
+    try registerExtensionTools(&reg, .{ .skills = true, .memory = true });
+    try webfetch.registerWebTools(&reg);
+    try reg.register(spawn_agent.definition);
+    try reg.register(spawn_agent.teammate_definition);
+    try reg.register(run_code.definition);
+    try reg.register(ask_user.definition);
+    if (!reg.contains(ask_user.canonical_definition.name)) {
+        try reg.register(ask_user.canonical_definition);
+    }
+    try tool_attachments.registerAttachments(&reg);
+    try present_mod.register(&reg);
+    try jobs_tool.register(&reg);
+    try read_image_mod.register(&reg);
+    try terminal_mod.register(&reg);
+    try session_query.register(&reg);
+    try schedule_mod.register(&reg);
+    try lsp_tool.register(&reg);
+    try team_task.register(&reg);
+    try agents_tool.register(&reg);
+    try session_events.register(&reg);
+    if (opts.preset) |kind| {
+        const spec = presets_mod.spec(kind);
+        const listed = try reg.list();
+        defer alloc.free(listed);
+        for (listed) |name| {
+            if (isPresetConstrainedName(name) and !builtinAllowedByPreset(spec.tools, name)) _ = reg.remove(name);
+        }
+    }
+    return .{ .reg = reg, .names = try reg.list() };
+}
+
+fn rsiComplete(rsi: *RsiRun, alloc: std.mem.Allocator, system_prompt: []const u8, user_text: []const u8) ![]const u8 {
+    const messages = [_]model.Message{
+        .{ .role = .user, .content = user_text },
+    };
+    var resp = try rsi.client.chat(.{
+        .messages = &messages,
+        .tools_json = "",
+        .system_prompt = system_prompt,
+        .reasoning_effort = if (rsi.cfg.reasoning_effort.len > 0) rsi.cfg.reasoning_effort else null,
+        .stream = false,
+    });
+    defer resp.deinit(alloc);
+    if (resp.content.len == 0) return error.EmptyModelReply;
+    return try alloc.dupe(u8, resp.content);
+}
+
+fn rsiPropose(ctx: *anyopaque, alloc: std.mem.Allocator, prompt: []const u8, tag: rsi_patch.Tag) anyerror![]const u8 {
+    const rsi: *RsiRun = @ptrCast(@alignCast(ctx));
+    var user: std.ArrayList(u8) = .empty;
+    defer user.deinit(alloc);
+    try user.appendSlice(alloc, "Task:\n");
+    try user.appendSlice(alloc, prompt);
+    try user.appendSlice(alloc, "\n\nTag: ");
+    try user.appendSlice(alloc, tag.asStr());
+    if (rsi.hints.len > 0) {
+        try user.appendSlice(alloc, "\n\nRecall (kind and signature only):\n");
+        for (rsi.hints) |hint| {
+            const line = try std.fmt.allocPrint(alloc, "- {s} {s} wins={d} losses={d}\n", .{
+                hint.kind, hint.sig, hint.wins, hint.losses,
+            });
+            defer alloc.free(line);
+            try user.appendSlice(alloc, line);
+        }
+    }
+    const json = try rsiComplete(rsi, alloc, rsi_driver.propose_prompt, user.items);
+    errdefer alloc.free(json);
+    rsi.pair = try rsi_patch.parseCandidates(alloc, json, rsi.enabled);
+    return json;
+}
+
+fn rsiJudge(ctx: *anyopaque, alloc: std.mem.Allocator, a: ?rsi_driver.Trace, b: ?rsi_driver.Trace) anyerror![]const u8 {
+    const rsi: *RsiRun = @ptrCast(@alignCast(ctx));
+    var user: std.ArrayList(u8) = .empty;
+    defer user.deinit(alloc);
+    try user.appendSlice(alloc, "Probe A:\n");
+    try user.appendSlice(alloc, if (a) |trace| trace.final_text else "(none)");
+    try user.appendSlice(alloc, "\n\nProbe B:\n");
+    try user.appendSlice(alloc, if (b) |trace| trace.final_text else "(none)");
+    return rsiComplete(rsi, alloc, rsi_driver.judge_prompt, user.items);
+}
+
+fn rsiProbe(ctx: *anyopaque, alloc: std.mem.Allocator, patch_index: usize, turns: usize) anyerror!rsi_driver.Trace {
+    _ = turns;
+    const rsi: *RsiRun = @ptrCast(@alignCast(ctx));
+    const dest = try std.fmt.allocPrint(alloc, "/tmp/zh_rsi_{d}_{d}", .{
+        std.c.getpid(), rsi_probe_seq.fetchAdd(1, .monotonic),
+    });
+    defer alloc.free(dest);
+
+    var was_worktree = false;
+    var armed = false;
+    defer if (armed) removeIsolate(rsi.io, rsi.run_cwd, dest, was_worktree);
+
+    const pair = rsi.pair orelse return error.ProbeFailed;
+    if (patch_index >= pair.accepted.len) return error.ProbeFailed;
+    const overlay = try rsi_patch.renderOverlay(alloc, rsi.stack, &pair.accepted[patch_index]);
+    defer alloc.free(overlay.prompt_suffix);
+
+    if (rsi_driver.isGitRepo(rsi.run_cwd)) {
+        const argv = rsi_driver.worktreeArgv(dest);
+        if (runArgv(rsi.io, rsi.run_cwd, &argv)) {
+            was_worktree = true;
+            armed = true;
+        } else {
+            removeIsolate(rsi.io, rsi.run_cwd, dest, false);
+            rsi_driver.copyTree(alloc, rsi.io, rsi.run_cwd, dest, rsi_copy_cap) catch return error.ProbeFailed;
+            armed = true;
+        }
+    } else {
+        rsi_driver.copyTree(alloc, rsi.io, rsi.run_cwd, dest, rsi_copy_cap) catch return error.ProbeFailed;
+        armed = true;
+    }
+
+    var probe_opts = rsi.opts;
+    probe_opts.exec_cwd = dest;
+    probe_opts.session_id = "";
+    probe_opts.rsi = false;
+    probe_opts.prompt_suffix = overlay.prompt_suffix;
+    probe_opts.tool_order = overlay.tool_order;
+
+    const saved_turns = rsi.cfg.max_turns;
+    rsi.cfg.max_turns = rsi.cfg.rsi_probe_turns;
+    defer rsi.cfg.max_turns = saved_turns;
+
+    const answer = agentRunOnce(alloc, rsi.cfg, probe_opts, rsi.prompt, null) catch return error.ProbeFailed;
+    errdefer alloc.free(answer);
+    try rsi.answers.append(alloc, answer);
+    return .{
+        .tool_names = "",
+        .errors = 0,
+        .truncated = false,
+        .final_text = answer,
+    };
+}
+
+fn rsiWinner(rsi: *const RsiRun, verdict: rsi_driver.Verdict) ?rsi_patch.Patch {
+    const pair = rsi.pair orelse return null;
+    const index: usize = switch (verdict) {
+        .a => 0,
+        .b => 1,
+        .baseline => return null,
+    };
+    if (index >= pair.accepted.len) return null;
+    return pair.accepted[index];
+}
+
+fn runTaskRsi(
+    alloc: std.mem.Allocator,
+    cfg: *config.Config,
+    opts: LoopOpts,
+    prompt: []const u8,
+    session_id: ?[]const u8,
+    home: []const u8,
+) !void {
+    var ctx = try cordis.Context.init(alloc);
+    defer ctx.deinit();
+    const io = ctx.io();
+
+    const dir = try std.fmt.allocPrint(alloc, "{s}/.zharness/rsi", .{home});
+    defer alloc.free(dir);
+
+    var stacks = try rsi_store.StackStore.init(alloc, dir);
+    defer stacks.deinit();
+    const tag = rsi_patch.classifyTag(prompt);
+    const stack = stacks.load(alloc, io, tag) catch |err| blk: {
+        rsiLog("stack load", err);
+        break :blk rsi_store.PatchStack{ .patches = try alloc.alloc(rsi_patch.Patch, 0) };
+    };
+    defer stack.deinit(alloc);
+
+    var meta = try rsi_store.MetaStore.init(alloc, dir);
+    defer meta.deinit();
+    meta.open(io) catch |err| rsiLog("meta open", err);
+    const hints = meta.recall(alloc, tag) catch |err| blk: {
+        rsiLog("meta recall", err);
+        break :blk rsi_store.HintList{ .items = &.{} };
+    };
+    defer hints.deinit(alloc);
+
+    var allow = try rsiAllowTools(alloc, opts);
+    defer {
+        alloc.free(allow.names);
+        allow.reg.deinit();
+    }
+
+    var client = if (cfg.resolvedProfile()) |prof|
+        model.ChatClient.initProvider(alloc, io, prof, cfg.model, cfg.api_key)
+    else
+        model.ChatClient.init(alloc, io, cfg.endpoint, cfg.model, cfg.api_key);
+
+    var rsi = RsiRun{
+        .cfg = cfg,
+        .opts = opts,
+        .io = io,
+        .client = &client,
+        .prompt = prompt,
+        .run_cwd = opts.exec_cwd orelse cfg.cwd,
+        .stack = stack.patches,
+        .hints = hints.items,
+        .enabled = allow.names,
+    };
+    defer if (rsi.pair) |pair| pair.deinit(alloc);
+    defer {
+        for (rsi.answers.items) |answer| alloc.free(answer);
+        rsi.answers.deinit(alloc);
+    }
+
+    // real_run_ok is optimistic so a winner's Decision.push is true. A later
+    // agentRunOnce error recomputes the loss and does not push.
+    var decision = try rsi_driver.decide(
+        alloc,
+        prompt,
+        stack.patches,
+        allow.names,
+        cfg.rsi_probe_turns,
+        true,
+        rsiPropose,
+        rsiProbe,
+        rsiJudge,
+        &rsi,
+    );
+    defer decision.deinit(alloc);
+
+    var run_opts = opts;
+    var standing_suffix: ?[]const u8 = null;
+    defer if (standing_suffix) |suffix| alloc.free(suffix);
+
+    if (decision.overlay) |overlay| {
+        if (overlay.prompt_suffix.len > 0) run_opts.prompt_suffix = overlay.prompt_suffix;
+        if (overlay.tool_order.len > 0) run_opts.tool_order = overlay.tool_order;
+    } else {
+        const standing = try rsi_patch.renderOverlay(alloc, stack.patches, null);
+        standing_suffix = standing.prompt_suffix;
+        if (standing.prompt_suffix.len > 0) run_opts.prompt_suffix = standing.prompt_suffix;
+        if (standing.tool_order.len > 0) run_opts.tool_order = standing.tool_order;
+    }
+
+    const selected = rsiWinner(&rsi, decision.verdict);
+    if (decision.meta == .loss_both) {
+        if (rsi.pair) |pair| {
+            for (pair.accepted) |cand| {
+                var sig = patchSignature(alloc, cand) catch |err| {
+                    rsiLog("signature", err);
+                    continue;
+                };
+                defer sig.deinit(alloc);
+                rsiAppend(&meta, io, tag, sig, .loss);
+            }
+        }
+    }
+    if (selected) |candidate| rsiWriteLast(alloc, io, cfg.cwd, tag, candidate, false);
+
+    const answer = agentRunOnce(alloc, cfg, run_opts, prompt, session_id) catch |err| {
+        if (selected) |candidate| {
+            var sig = patchSignature(alloc, candidate) catch |sig_err| {
+                rsiLog("signature", sig_err);
+                return err;
+            };
+            defer sig.deinit(alloc);
+            rsiAppend(&meta, io, tag, sig, .loss);
+        }
+        return err;
+    };
+    defer alloc.free(answer);
+
+    if (decision.push) {
+        if (selected) |candidate| {
+            stacks.push(io, tag, candidate) catch |err| rsiLog("stack push", err);
+            if (patchSignature(alloc, candidate)) |sig_ok| {
+                var sig = sig_ok;
+                defer sig.deinit(alloc);
+                rsiAppend(&meta, io, tag, sig, .win);
+            } else |err| rsiLog("signature", err);
+        }
+    }
+    if (selected) |candidate| rsiWriteLast(alloc, io, cfg.cwd, tag, candidate, true);
+
     if (session_id) |sid| {
         std.debug.print("\nsession saved: {s}/.zharness/sessions/{s}.json\n", .{ cfg.cwd, sid });
     }
@@ -3117,13 +3569,14 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         }
 
-        const lopts = try optsFromFlags(alloc, &flags);
+        var lopts = try optsFromFlags(alloc, &flags);
 
         // load config in a sub-allocator to apply overrides + api-key check
         var cfg = try config.load(alloc);
         defer cfg.deinit();
         try cfg.applyOverrides(flags.model, flags.provider, flags.no_stream);
         applyPermissionFlagOverrides(&cfg, flags);
+        lopts.rsi = flags.rsi or cfg.rsi;
 
         if (cfg.api_key.len == 0) {
             std.debug.print(
@@ -3148,7 +3601,8 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         };
 
-        const lopts = try optsFromFlags(alloc, &flags);
+        var lopts = try optsFromFlags(alloc, &flags);
+        lopts.rsi = false;
 
         var cfg = try config.load(alloc);
         defer cfg.deinit();
@@ -3181,7 +3635,8 @@ pub fn main(init: std.process.Init) !void {
         defer cfg.deinit();
         try cfg.applyOverrides(flags.model, flags.provider, flags.no_stream);
         applyPermissionFlagOverrides(&cfg, flags);
-        const lopts = try optsFromFlags(alloc, &flags);
+        var lopts = try optsFromFlags(alloc, &flags);
+        lopts.rsi = false;
         const ov = ServeOverrides{
             .model = flags.model,
             .provider = flags.provider,

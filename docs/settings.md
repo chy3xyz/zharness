@@ -38,6 +38,9 @@ upstream `settings-conflict` error.
 `[agent] compact_threshold` / `compact_keep_recent` are read by the runtime at
 startup (context compaction, see `src/agent/compaction.zig`); they are not part
 of the `agent` settings RPC namespace, and the settings writer preserves them.
+
+- `rsi` (bool, default false): before `zh run`, try two constrained harness patches in an isolated directory and keep the one the model prefers. Weights stay frozen.
+- `rsi_probe_turns` (integer, default 4): turn cap for each probe.
 | `llm-deepseek` | `{baseURL, apiKeyEnv?, models?: [{id,…}]}` | `[model] endpoint/api_key/models` | restart |
 | `ui-theme` | `{preference: light\|dark\|system}` | `[preferences] theme` | live* |
 | `locale` | `{preference?: zh\|en}` | `[preferences] locale` | live* |
