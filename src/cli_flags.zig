@@ -20,6 +20,8 @@ pub const SubFlags = struct {
     model: ?[]const u8 = null,
     provider: ?[]const u8 = null,
     no_stream: bool = false,
+    /// One contrastive harness pass before `zh run` (k=1, two candidates).
+    rsi: bool = false,
     session_id: ?[]const u8 = null,
     /// Agent preset name (dev.md §XXVIII): standard|minimal|ptc|creative.
     preset: ?[]const u8 = null,
@@ -94,6 +96,8 @@ pub fn parseSubFlags(args: []const []const u8, max_positionals: usize) ParseErro
             out.mcp_count += 1;
         } else if (std.mem.eql(u8, a, "--no-stream")) {
             out.no_stream = true;
+        } else if (std.mem.eql(u8, a, "--rsi")) {
+            out.rsi = true;
         } else if (std.mem.startsWith(u8, a, "--") and a.len > 2) {
             return error.UnknownFlag;
         } else {
@@ -136,6 +140,12 @@ test "parseSubFlags preset sandbox and repeatable mcp" {
     try std.testing.expectEqual(@as(usize, 2), f.mcp_count);
     try std.testing.expectEqualStrings("npx -y a", f.mcp_cmds[0].?);
     try std.testing.expectEqualStrings("uvx b", f.mcp_cmds[1].?);
+}
+
+test "parseSubFlags accepts --rsi" {
+    const f = try parseSubFlags(&.{ "--rsi", "fix the build" }, 1);
+    try std.testing.expect(f.rsi);
+    try std.testing.expectEqualStrings("fix the build", f.prompt.?);
 }
 
 test "parseSubFlags caps mcp servers" {

@@ -38,6 +38,10 @@ pub const Config = struct {
     stream: bool = true,
     cwd: []const u8 = ".",
     max_turns: usize = 64,
+    /// Opt-in contrastive harness pass for `zh run`. Default off.
+    rsi: bool = false,
+    /// Turn cap for each RSI probe. The real task keeps `max_turns`.
+    rsi_probe_turns: usize = 4,
     /// Context-compaction character budget for the whole transcript. When the
     /// summed `content` lengths reach this, older messages collapse into one
     /// summary (see agent/compaction.zig). 0 disables compaction.
@@ -375,6 +379,10 @@ pub fn loadFromSnapshot(alloc: std.mem.Allocator, env: EnvSnapshot) !Config {
                     cfg.reasoning_effort = v;
                 } else if (in_agent and std.mem.eql(u8, e.key, "stream")) {
                     cfg.stream = e.val.boolean;
+                } else if (in_agent and std.mem.eql(u8, e.key, "rsi")) {
+                    if (e.val == .boolean) cfg.rsi = e.val.boolean;
+                } else if (in_agent and std.mem.eql(u8, e.key, "rsi_probe_turns")) {
+                    if (e.val == .int and e.val.int > 0) cfg.rsi_probe_turns = @intCast(e.val.int);
                 } else if (in_general and std.mem.eql(u8, e.key, "sandbox_mode")) {
                     if (e.val == .str) cfg.sandbox_mode = Config.SandboxMode.fromString(e.val.str);
                 } else if (in_general and std.mem.eql(u8, e.key, "approval_policy")) {
@@ -811,6 +819,25 @@ test "toml apply kvs into empty document creates sections" {
     });
     defer alloc.free(updated);
     try std.testing.expect(std.mem.indexOf(u8, updated, "[model]\nmodel = \"m1\"\n\n[preferences]\nlocale = \"en\"") != null);
+}
+
+test "agent rsi_probe_turns loads from toml and missing keys stay at defaults" {
+    const alloc = std.testing.allocator;
+    const doc =
+        \\[agent]
+        \\rsi = true
+        \\rsi_probe_turns = 6
+        \\
+    ;
+    var cfg = try loadFromSnapshot(alloc, .{ .config_toml = doc });
+    defer cfg.deinit();
+    try std.testing.expect(cfg.rsi);
+    try std.testing.expectEqual(@as(usize, 6), cfg.rsi_probe_turns);
+
+    var defaults = try loadFromSnapshot(alloc, .{});
+    defer defaults.deinit();
+    try std.testing.expect(!defaults.rsi);
+    try std.testing.expectEqual(@as(usize, 4), defaults.rsi_probe_turns);
 }
 
 test "toml raw json value round trips verbatim" {
