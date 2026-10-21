@@ -117,6 +117,7 @@ comptime {
     _ = @import("dynamic/sandbox.zig");
     _ = @import("dynamic/wire.zig");
     _ = @import("rsi/patch.zig");
+    _ = @import("rsi/store.zig");
 }
 
 comptime {
