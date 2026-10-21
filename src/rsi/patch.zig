@@ -113,7 +113,9 @@ const Fields = struct {
 };
 
 /// Scans `candidates` in order. Keeps at most two patches that pass validation.
-/// Unparseable input returns an empty slice; allocator failures still return an error.
+/// A validation failure drops that patch and scanning continues. A structural
+/// failure (unreadable candidate, missing `]`, or a truncated document) drops
+/// every patch and returns an empty slice. Allocator failures still return an error.
 pub fn parseCandidates(
     alloc: std.mem.Allocator,
     raw: []const u8,
@@ -129,26 +131,41 @@ pub fn parseCandidates(
         return .{ .accepted = try accepted.toOwnedSlice(alloc) };
     };
     var i = bracket + 1;
-    while (accepted.items.len < max_accepted and i < raw.len) {
+    var saw_close = false;
+    while (i < raw.len) {
         skipWs(raw, &i);
         if (i >= raw.len) break;
         switch (raw[i]) {
-            ']' => break,
+            ']' => {
+                saw_close = true;
+                break;
+            },
             ',' => i += 1,
             '{' => {
-                const before = i;
-                const patch = try parseObject(alloc, raw, &i, enabled_tools) orelse {
-                    if (i == before) i += 1;
-                    continue;
+                const patch = parseObject(alloc, raw, &i, enabled_tools) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    error.Structural => return abandon(alloc, &accepted),
                 };
-                accepted.append(alloc, patch) catch |err| {
-                    patch.deinit(alloc);
+                if (accepted.items.len >= max_accepted) {
+                    if (patch) |extra| extra.deinit(alloc);
+                    continue;
+                }
+                const kept = patch orelse continue;
+                accepted.append(alloc, kept) catch |err| {
+                    kept.deinit(alloc);
                     return err;
                 };
             },
-            else => i += 1,
+            else => return abandon(alloc, &accepted),
         }
     }
+    if (!saw_close) return abandon(alloc, &accepted);
+    return .{ .accepted = try accepted.toOwnedSlice(alloc) };
+}
+
+fn abandon(alloc: std.mem.Allocator, accepted: *std.ArrayList(Patch)) !CandidatePair {
+    for (accepted.items) |p| p.deinit(alloc);
+    accepted.clearRetainingCapacity();
     return .{ .accepted = try accepted.toOwnedSlice(alloc) };
 }
 
@@ -237,15 +254,11 @@ fn parseObject(
 
     var fields = Fields{};
     errdefer fields.deinit(alloc);
-    var ok = true;
     var closed = false;
 
     while (i.* < raw.len) {
         skipWs(raw, i);
-        if (i.* >= raw.len) {
-            ok = false;
-            break;
-        }
+        if (i.* >= raw.len) break;
         if (raw[i.*] == '}') {
             i.* += 1;
             closed = true;
@@ -256,29 +269,17 @@ fn parseObject(
             continue;
         }
 
-        const key = try readQuoted(alloc, raw, i) orelse {
-            ok = false;
-            break;
-        };
+        const key = try readQuoted(alloc, raw, i) orelse return error.Structural;
         defer alloc.free(key);
 
         skipWs(raw, i);
-        if (i.* >= raw.len or raw[i.*] != ':') {
-            ok = false;
-            break;
-        }
+        if (i.* >= raw.len or raw[i.*] != ':') return error.Structural;
         i.* += 1;
         skipWs(raw, i);
-        if (i.* >= raw.len) {
-            ok = false;
-            break;
-        }
+        if (i.* >= raw.len) return error.Structural;
 
         if (raw[i.*] == '"') {
-            const val = try readQuoted(alloc, raw, i) orelse {
-                ok = false;
-                break;
-            };
+            const val = try readQuoted(alloc, raw, i) orelse return error.Structural;
             if (std.mem.eql(u8, key, "kind")) {
                 replaceString(&fields.kind, alloc, val);
             } else if (std.mem.eql(u8, key, "text")) {
@@ -293,10 +294,7 @@ fn parseObject(
             const is_tools = std.mem.eql(u8, key, "tools");
             const max_keep: usize = if (is_steps) max_steps else if (is_tools) max_tools else 0;
             const truncate = is_steps or !is_tools;
-            const parsed = try readStringArray(alloc, raw, i, max_keep, truncate) orelse {
-                ok = false;
-                break;
-            };
+            const parsed = try readStringArray(alloc, raw, i, max_keep, truncate) orelse return error.Structural;
             if (is_steps) {
                 replaceList(&fields.steps, alloc, parsed.items);
             } else if (is_tools) {
@@ -311,18 +309,10 @@ fn parseObject(
             } else {
                 freeStrSlice(alloc, parsed.items);
             }
-        } else {
-            ok = false;
-            break;
-        }
+        } else return error.Structural;
     }
 
-    if (!ok or !closed) {
-        fields.deinit(alloc);
-        i.* = start;
-        skipBalanced(raw, i);
-        return null;
-    }
+    if (!closed) return error.Structural;
 
     const patch = materialize(&fields, enabled_tools);
     fields.deinit(alloc);
@@ -477,36 +467,6 @@ fn decodeEscapes(alloc: std.mem.Allocator, input: []const u8) ![]u8 {
     return try out.toOwnedSlice(alloc);
 }
 
-fn skipBalanced(raw: []const u8, i: *usize) void {
-    if (i.* >= raw.len) return;
-    var depth: usize = 0;
-    var in_str = false;
-    while (i.* < raw.len) : (i.* += 1) {
-        const c = raw[i.*];
-        if (in_str) {
-            if (c == '\\' and i.* + 1 < raw.len) {
-                i.* += 1;
-                continue;
-            }
-            if (c == '"') in_str = false;
-            continue;
-        }
-        switch (c) {
-            '"' => in_str = true,
-            '{', '[' => depth += 1,
-            '}', ']' => {
-                if (depth == 0) return;
-                depth -= 1;
-                if (depth == 0) {
-                    i.* += 1;
-                    return;
-                }
-            },
-            else => {},
-        }
-    }
-}
-
 fn replaceString(slot: *?[]u8, alloc: std.mem.Allocator, val: []u8) void {
     if (slot.*) |old| alloc.free(old);
     slot.* = val;
@@ -601,4 +561,24 @@ test "parseCandidates keeps six checklist steps and drops empty text" {
     for (expect, steps) |want, got| {
         try std.testing.expectEqualStrings(want, got);
     }
+}
+
+test "parseCandidates drops every patch when candidate JSON is truncated" {
+    const alloc = std.testing.allocator;
+    const enabled = &.{ "file_read", "file_edit" };
+
+    const broken_then_valid = "{\"candidates\":[{broken},{\"kind\":\"retry_policy\",\"policy\":\"none\"}]}";
+    const pair_a = try parseCandidates(alloc, broken_then_valid, enabled);
+    defer pair_a.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), pair_a.accepted.len);
+
+    const valid_then_broken = "{\"candidates\":[{\"kind\":\"retry_policy\",\"policy\":\"none\"},{broken}]}";
+    const pair_b = try parseCandidates(alloc, valid_then_broken, enabled);
+    defer pair_b.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), pair_b.accepted.len);
+
+    const truncated = "{\"candidates\":[{\"kind\":\"append_instruction\",\"text\":\"Check the build first.\"}";
+    const pair_c = try parseCandidates(alloc, truncated, enabled);
+    defer pair_c.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), pair_c.accepted.len);
 }
