@@ -35,7 +35,8 @@ pub fn classifyTag(prompt: []const u8) Tag {
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0 or needle.len > haystack.len) return needle.len == 0;
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
     var i: usize = 0;
     while (i + needle.len <= haystack.len) : (i += 1) {
         if (windowEqualsIgnoreCase(haystack[i..][0..needle.len], needle)) return true;
@@ -57,4 +58,11 @@ test "classifyTag picks the first closed-vocabulary hit" {
     try std.testing.expectEqual(Tag.@"test", classifyTag("add a test for tags"));
     try std.testing.expectEqual(Tag.code_edit, classifyTag("edit src/main.zig"));
     try std.testing.expectEqual(Tag.other, classifyTag("hello"));
+
+    try std.testing.expectEqual(Tag.debug, classifyTag("debug this test"));
+    try std.testing.expectEqual(Tag.explain, classifyTag("explain then edit"));
+
+    try std.testing.expectEqual(Tag.debug, classifyTag("DEBUG"));
+    try std.testing.expectEqual(Tag.refactor, classifyTag("ReFactor"));
+    try std.testing.expectEqual(Tag.code_edit, classifyTag("EDIT"));
 }
