@@ -5,3 +5,6 @@ zig-out/
 .zharness/
 .omo/
 _ref/
+.build/
+.pnpm-store/
+zh_u.log
