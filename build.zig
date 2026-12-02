@@ -53,4 +53,23 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(test_exe);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
+
+    // Benchmark harness. Always ReleaseFast: timings from a Debug build are
+    // meaningless. The run step depends on install so startup timing can exec
+    // the freshly built ./zig-out/bin/zh.
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("src/bench.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+    });
+    bench_mod.addImport("cordis", cordis_mod);
+    const bench_exe = b.addExecutable(.{
+        .name = "zh-bench",
+        .root_module = bench_mod,
+    });
+    const run_bench = b.addRunArtifact(bench_exe);
+    run_bench.step.dependOn(b.getInstallStep());
+    const bench_step = b.step("bench", "Run micro-benchmarks");
+    bench_step.dependOn(&run_bench.step);
 }
