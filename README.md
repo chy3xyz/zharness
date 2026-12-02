@@ -88,6 +88,16 @@ zig build                    # builds ./zig-out/bin/zh
 The Linux binaries are statically linked; the macOS ones link the system
 libSystem.
 
+### One-line install
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/chy3xyz/zharness/master/scripts/install.sh | sh
+```
+
+Installs the latest release to `~/.local/bin/zh` (override with `VERSION=vX.Y.Z`
+or `PREFIX=...`). `scripts/install.sh --print-url` prints the artifact URL
+without downloading.
+
 ### Set API Key
 
 ```bash

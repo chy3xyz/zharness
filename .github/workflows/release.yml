@@ -1,0 +1,43 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish release artifacts
+    runs-on: macos-latest
+    steps:
+      - name: Checkout zharness
+        uses: actions/checkout@v4
+        with:
+          path: zharness
+
+      - name: Checkout zcordis (sibling path dependency)
+        uses: actions/checkout@v4
+        with:
+          repository: chy3xyz/zcordis
+          path: zcordis
+
+      - name: Set up Zig (pinned, matches .zigversion)
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+
+      - name: Build release artifacts
+        working-directory: zharness
+        run: zig build release
+
+      - name: Publish GitHub Release
+        working-directory: zharness
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" zig-out/dist/* \
+            --title "${GITHUB_REF_NAME}" \
+            --notes "zharness ${GITHUB_REF_NAME}" \
+            --verify-tag
