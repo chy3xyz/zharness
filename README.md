@@ -73,6 +73,21 @@ cd zharness
 zig build                    # builds ./zig-out/bin/zh
 ```
 
+### Prebuilt binaries
+
+`zig build release` cross-compiles stripped `ReleaseSmall` binaries into
+`zig-out/dist/`:
+
+| Artifact | Target |
+|---|---|
+| `zharness-macos-aarch64` | macOS (Apple silicon) |
+| `zharness-macos-x86_64` | macOS (Intel) |
+| `zharness-linux-aarch64` | Linux (fully static musl) |
+| `zharness-linux-x86_64` | Linux (fully static musl) |
+
+The Linux binaries are statically linked; the macOS ones link the system
+libSystem.
+
 ### Set API Key
 
 ```bash

@@ -22,6 +22,7 @@ git clone https://github.com/chy3xyz/zcordis.git ../zcordis
 zig build                                  # build ./zig-out/bin/zh
 zig build test                             # full suite (512 tests)
 zig build bench                            # micro-benchmarks (docs/benchmarks.md)
+zig build release                          # 4 stripped artifacts -> zig-out/dist/
 zig build test -Dtest-filter="shell echo"  # a single test by name
 zig build run -- run "..."                 # run the agent (needs ZHARNESS_API_KEY)
 zig build -Doptimize=ReleaseSafe           # optimized test build

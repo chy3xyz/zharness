@@ -72,4 +72,37 @@ pub fn build(b: *std.Build) void {
     run_bench.step.dependOn(b.getInstallStep());
     const bench_step = b.step("bench", "Run micro-benchmarks");
     bench_step.dependOn(&run_bench.step);
+
+    // Release artifacts: stripped ReleaseSmall binaries for the two supported
+    // OS/arch pairs on each side, installed under zig-out/dist/ with stable
+    // names (so a release workflow can attach them directly).
+    const release_step = b.step("release", "Build stripped macOS/Linux binaries into zig-out/dist/");
+    const ReleaseTarget = struct {
+        query: std.Target.Query,
+        name: []const u8,
+    };
+    const release_targets = [_]ReleaseTarget{
+        .{ .query = .{ .cpu_arch = .aarch64, .os_tag = .macos }, .name = "zharness-macos-aarch64" },
+        .{ .query = .{ .cpu_arch = .x86_64, .os_tag = .macos }, .name = "zharness-macos-x86_64" },
+        .{ .query = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl }, .name = "zharness-linux-aarch64" },
+        .{ .query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl }, .name = "zharness-linux-x86_64" },
+    };
+    for (release_targets) |rt| {
+        const q = b.resolveTargetQuery(rt.query);
+        const dep = b.dependency("zcordis", .{ .target = q, .optimize = .ReleaseSmall });
+        const rm = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = q,
+            .optimize = .ReleaseSmall,
+            .strip = true,
+            .link_libc = true,
+        });
+        rm.addImport("cordis", dep.module("cordis"));
+        const rel_exe = b.addExecutable(.{ .name = rt.name, .root_module = rm });
+        const inst = b.addInstallArtifact(rel_exe, .{
+            .dest_dir = .{ .override = .{ .custom = "dist" } },
+            .dest_sub_path = rt.name,
+        });
+        release_step.dependOn(&inst.step);
+    }
 }
