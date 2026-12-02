@@ -59,10 +59,10 @@ jobs:
           zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSmall
           zig build -Dtarget=aarch64-linux-musl -Doptimize=ReleaseSmall
 
-  # Linux tests are not gated yet (the suite still assumes a macOS runner);
-  # this job proves the Linux build and the bench harness work.
+  # The full suite runs on Linux too; ubuntu-latest ships git and curl, which a
+  # few probes shell out to. Verified locally in ubuntu:24.04 (510 pass, 2 skip).
   linux-build:
-    name: Linux build & bench
+    name: Linux build & test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout zharness
@@ -88,6 +88,14 @@ jobs:
       - name: Build (Debug)
         working-directory: zharness
         run: zig build
+
+      - name: Test (Debug)
+        working-directory: zharness
+        run: zig build test
+
+      - name: Test (ReleaseSafe)
+        working-directory: zharness
+        run: zig build test -Doptimize=ReleaseSafe
 
       - name: Bench (smoke)
         working-directory: zharness

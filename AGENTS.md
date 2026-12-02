@@ -44,7 +44,7 @@ zig fmt src/ test examples/ build.zig      # MUST run before committing Zig chan
 
 ## CI
 
-`.github/workflows/ci.yml` runs the full test suite on macOS and a build + bench
-smoke on Linux, both with Zig 0.17.0, checking out `zcordis` as a sibling so the
+`.github/workflows/ci.yml` runs the full test suite on macOS and Linux (Debug +
+ReleaseSafe) with Zig 0.17.0, checking out `zcordis` as a sibling so the
 `../zcordis` path dependency resolves. The macOS job also cross-compiles for
-`x86_64-linux-musl` and `aarch64-linux-musl` as a portability guard.
+`x86_64-linux-musl` and `aarch64-linux-musl` and both jobs smoke `zig build bench`.
