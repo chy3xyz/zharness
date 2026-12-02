@@ -47,6 +47,10 @@ trajectory, workflow-run replay, dynamic Cordis (`dynamic.getClientCode` /
 upstream's bad-request envelope shape, so panels the backend does not
 implement simply idle.
 
+The method-level matrix (implemented / partial / absent, plus known
+deviations) is [protocol-compat.md](protocol-compat.md); a test keeps it in
+sync with the dispatch table.
+
 A legacy minimal JSON API (`POST /run`, `GET /sessions`, `/healthz`, `/events`)
 remains available on the same port for scripts.
 

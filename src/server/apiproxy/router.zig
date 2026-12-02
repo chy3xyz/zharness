@@ -2818,3 +2818,8 @@ test "forkSessionFiles copies a transcript into a new session" {
     // A missing source is fork-unavailable.
     try testing.expectError(error.ForkUnavailable, forkSessionFiles(io, alloc, "/tmp/zh_fork_test", "zh_fork_absent"));
 }
+
+test {
+    // Pulls the protocol-manifest drift test into the suite.
+    _ = @import("protocol_manifest.zig");
+}
