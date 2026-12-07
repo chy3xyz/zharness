@@ -93,7 +93,10 @@ fn read(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, args: []const u8)
         return fail(alloc, "session_read: missing 'sessionId'");
     defer alloc.free(sid);
 
-    const path = try apx_sessions.transcriptPath(alloc, cwd, sid);
+    const path = apx_sessions.transcriptPath(alloc, cwd, sid) catch |e| switch (e) {
+        error.InvalidSessionId => return fail(alloc, "session_read: bad session id"),
+        else => return e,
+    };
     defer alloc.free(path);
     const msgs = apx_sessions.loadTranscript(io, alloc, path) catch |e| switch (e) {
         error.FileNotFound => return fail(alloc, "session_read: unknown session id"),
@@ -155,4 +158,24 @@ test "session query tools search and read transcripts" {
     var r3 = try execute(alloc, io, cwd, .{ .name = "session_read", .arguments = "{\"sessionId\":\"zh_sq_absent\"}" });
     defer freeResult(alloc, &r3);
     try testing.expect(!r3.success);
+}
+
+test "session_read rejects a path-shaped id" {
+    const alloc = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const outside = "/tmp/zh_sess_secret.json";
+    try std.Io.Dir.writeFile(.cwd(), io, .{
+        .sub_path = outside,
+        .data = "[{\"role\":\"user\",\"content\":\"secret-token\"}]",
+    });
+    defer std.Io.Dir.deleteFile(.cwd(), io, outside) catch {};
+
+    var r = try execute(alloc, io, "/tmp/zh_sess_ws", .{
+        .name = "session_read",
+        .arguments = "{\"sessionId\":\"../../zh_sess_secret\"}",
+    });
+    defer freeResult(alloc, &r);
+    try testing.expect(!r.success);
+    try testing.expect(std.mem.indexOf(u8, r.err_msg.?, "bad session id") != null);
+    try testing.expect(std.mem.indexOf(u8, r.output, "secret-token") == null);
 }

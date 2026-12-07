@@ -43,13 +43,11 @@ pub fn freeLoaded(alloc: std.mem.Allocator, l: *Loaded) void {
     alloc.free(l.name);
 }
 
-/// Read + validate + base64-encode one image file. Caller frees via
-/// `freeLoaded`. Errors: ImageNotFound, ImageTooLarge, UnsupportedImageType.
+/// Read + validate + base64-encode one image file inside `cwd`. Caller frees
+/// via `freeLoaded`. Errors: OutsideWorkspace, ImageNotFound, ImageTooLarge,
+/// UnsupportedImageType.
 pub fn load(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, path: []const u8) !Loaded {
-    const resolved = if (std.fs.path.isAbsolute(path))
-        try alloc.dupe(u8, path)
-    else
-        try std.fs.path.resolve(alloc, &.{ cwd, path });
+    const resolved = (try builtin.confinePath(alloc, cwd, path)) orelse return error.OutsideWorkspace;
     defer alloc.free(resolved);
 
     const bytes = std.Io.Dir.readFileAlloc(.cwd(), io, resolved, alloc, .limited(max_bytes)) catch |e| switch (e) {
@@ -105,4 +103,22 @@ test "read_image rejects non-images and missing files" {
     defer std.Io.Dir.deleteFile(.cwd(), io, path) catch {};
     try testing.expectError(error.UnsupportedImageType, load(alloc, io, "/tmp", "zh_read_image_notimage.txt"));
     try testing.expectError(error.ImageNotFound, load(alloc, io, "/tmp", "zh_read_image_absent.png"));
+}
+
+test "read_image refuses a file outside the workspace" {
+    const alloc = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = "/tmp/zh_img_ws";
+    var dir_z: [32:0]u8 = undefined;
+    @memcpy(dir_z[0..dir.len], dir);
+    dir_z[dir.len] = 0;
+    _ = std.c.mkdir(&dir_z, 0o755);
+    const path = "/tmp/zh_img_outside.png";
+    const bytes = try std.base64.standard.Decoder.calcSizeForSlice(tiny_png_b64);
+    const raw = try alloc.alloc(u8, bytes);
+    defer alloc.free(raw);
+    try std.base64.standard.Decoder.decode(raw, tiny_png_b64);
+    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = path, .data = raw });
+    defer std.Io.Dir.deleteFile(.cwd(), io, path) catch {};
+    try testing.expectError(error.OutsideWorkspace, load(alloc, io, dir, path));
 }

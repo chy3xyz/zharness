@@ -904,6 +904,8 @@ pub const LoopExtensions = struct {
     approval_mode: config.Config.ApprovalMode = .ask,
     /// RSI probe: refuse terminal shells, which ignore the loop cwd.
     isolate: bool = false,
+    /// User project a probe must not read. Empty outside probes.
+    protect_reads: []const u8 = "",
     /// The owning loop (set after construction) for image attachments.
     loop: ?*agent.AgentLoop = null,
 
@@ -918,9 +920,11 @@ pub const LoopExtensions = struct {
 
     /// Permission gate: consult the shared ApprovalStore for this session.
     /// Fail-closed — with no interactive answerer \`ask\` resolves unavailable
-    /// (a denial) and \`never\` rejects outright.
+    /// (a denial) and \`never\` rejects outright. An isolated probe does not
+    /// wait on the user; the sandbox still applies to shell commands.
     fn approve(ctx: *anyopaque, tool_name: []const u8, reason: []const u8) agent.ApprovalVerdict {
         const self: *LoopExtensions = @ptrCast(@alignCast(ctx));
+        if (self.isolate) return .allowed;
         const store = questions.sharedApprovalStore() catch return .unavailable;
         store.setPolicy(self.session_id, switch (self.approval_mode) {
             .ask => .ask,
@@ -1012,7 +1016,7 @@ pub const LoopExtensions = struct {
             const s = try wm.snapshotPrompt(alloc);
             if (s.len > 0) try parts.append(alloc, s) else alloc.free(s);
         }
-        {
+        if (!self.isolate) {
             const s = try schedule_mod.renderSection(alloc);
             if (s.len > 0) try parts.append(alloc, s) else alloc.free(s);
         }
@@ -1029,7 +1033,16 @@ pub const LoopExtensions = struct {
     /// falls back to the builtin executors).
     fn execTool(ctx: *anyopaque, alloc: std.mem.Allocator, io: std.Io, call: tool_builtin.ToolCall) anyerror!?tool_builtin.ToolResult {
         const self: *LoopExtensions = @ptrCast(@alignCast(ctx));
-        if (jobs_tool.isJobTool(call.name)) return try jobs_tool.execute(alloc, io, self.cwd, call);
+        if (jobs_tool.isJobTool(call.name)) {
+            if (self.isolate) {
+                return .{
+                    .success = false,
+                    .output = "",
+                    .err_msg = try alloc.dupe(u8, "job tools are unavailable in an isolated probe"),
+                };
+            }
+            return try jobs_tool.execute(alloc, io, self.cwd, call);
+        }
         if (terminal_mod.isTerminalTool(call.name)) {
             if (self.isolate) {
                 return .{
@@ -1041,6 +1054,15 @@ pub const LoopExtensions = struct {
             return try terminal_mod.execute(alloc, call);
         }
         if (session_query.isSessionQueryTool(call.name)) return try session_query.execute(alloc, io, self.cwd, call);
+        if (isolateDeniesTool(call.name)) {
+            if (self.isolate) {
+                return .{
+                    .success = false,
+                    .output = "",
+                    .err_msg = try alloc.dupe(u8, "this tool is unavailable in an isolated probe"),
+                };
+            }
+        }
         if (schedule_mod.isScheduleTool(call.name)) return try schedule_mod.execute(alloc, call);
         if (lsp_tool.isLspTool(call.name)) return try lsp_tool.execute(alloc, io, self.cwd, call);
         if (team_task.isTeamTaskTool(call.name)) return try team_task.execute(alloc, call);
@@ -1091,12 +1113,22 @@ pub const LoopExtensions = struct {
             return tool_builtin.ToolResult{ .success = r.success, .output = r.output, .err_msg = r.err_msg };
         }
         if (std.mem.eql(u8, call.name, "web_fetch") or std.mem.eql(u8, call.name, "web_search"))
-            return try webfetch.execute(alloc, self.cwd, call);
+            return try webfetch.executeGuarded(alloc, self.cwd, call, .{
+                .isolate = self.isolate,
+                .protect_reads = self.protect_reads,
+            });
         if (std.mem.startsWith(u8, call.name, "mcp_")) {
             const res = mcp_bridge.execute(alloc, call.name, call.arguments);
             return res;
         }
         if (std.mem.startsWith(u8, call.name, "cordis_")) {
+            if (self.isolate) {
+                return .{
+                    .success = false,
+                    .output = "",
+                    .err_msg = try alloc.dupe(u8, "cordis tools are unavailable in an isolated probe"),
+                };
+            }
             const r = try preset_tools.execute(alloc, .{ .name = call.name, .arguments = call.arguments });
             return .{ .success = r.success, .output = r.output, .err_msg = r.err_msg };
         }
@@ -1295,7 +1327,7 @@ fn goalStatusFromStr(s: []const u8) ?goal_mod.Status {
 /// live in LoopExtensions.execTool; the names are intercepted by the agent
 /// loop before builtin dispatch. skill_use is offered only when skills were
 /// discovered; memory_* only when the persistent store is available.
-pub fn registerExtensionTools(reg: *tool_reg.ToolRegistry, opts: struct { skills: bool, memory: bool }) !void {
+pub fn registerExtensionTools(reg: *tool_reg.ToolRegistry, opts: struct { skills: bool, memory: bool, cordis: bool = true }) !void {
     try reg.register(.{
         .name = plan_mod.TOOL_SCHEMAS[0].name,
         .description = "Add a task to your plan checklist. Use for multi-step work so progress stays visible across turns.",
@@ -1362,10 +1394,11 @@ pub fn registerExtensionTools(reg: *tool_reg.ToolRegistry, opts: struct { skills
             ,
         });
     }
-    // Dynamic-Cordis surface (docs/dynamic-cordis-spec.md §9). Registered
-    // unconditionally like ask_user: before the host calls setCordisCtx the
-    // executor answers with teaching text instead of acting.
-    for (preset_tools.definitions) |d| try reg.register(d);
+    // Dynamic-Cordis runs host code in-process. Probes leave it unregistered
+    // so a patch cannot execute outside the isolate.
+    if (opts.cordis) {
+        for (preset_tools.definitions) |d| try reg.register(d);
+    }
 }
 
 // ── serve (dev.md §XXIII): HTTP API over the agent loop ─────────────────────
@@ -1406,7 +1439,7 @@ fn serveRunTask(
     defer run_cfg.deinit();
     // Run on the server's long-lived allocator, then re-home the answer into
     // the request arena the API layer frees from.
-    const answer = try agentRunOnce(st.alloc, &run_cfg, st.opts, prompt, session_id, null);
+    const answer = try agentRunOnce(st.alloc, &run_cfg, st.opts, prompt, session_id, null, null);
     defer st.alloc.free(answer);
     return try alloc.dupe(u8, answer);
 }
@@ -2013,7 +2046,7 @@ fn runDetachedForGui(alloc: std.mem.Allocator, base_cfg: *config.Config, ov: Ser
     }
 
     hostPublishFmtSession(session_id, true);
-    _ = agentRunOnce(alloc, &run_cfg, run_opts, prompt, session_id, null) catch {
+    _ = agentRunOnce(alloc, &run_cfg, run_opts, prompt, session_id, null, null) catch {
         if (g_mux_run_error == null) g_mux_run_error = gpaAlloc().dupe(u8, "run failed") catch null;
         const step_data = std.fmt.allocPrint(gpaAlloc(), "{{\"turn\":{d},\"step\":0}}", .{g_current_turn}) catch return;
         defer gpaAlloc().free(step_data);
@@ -2199,7 +2232,7 @@ fn wfStepRunner(
         // Per-step turn budget rides through a config copy.
         st.cfg.max_turns = mt;
     }
-    const answer = try agentRunOnce(st.alloc, st.cfg, opts, prompt_buf.items, null, null);
+    const answer = try agentRunOnce(st.alloc, st.cfg, opts, prompt_buf.items, null, null, null);
     // Re-home into the executor's expected allocator (`alloc` here is the
     // caller-provided one; agentRunOnce used the state's allocator).
     defer st.alloc.free(answer);
@@ -2334,7 +2367,6 @@ fn printUsage() void {
         \\  --model X        Override the model
         \\  --provider Y     deepseek | openai-compat | anthropic | ollama
         \\  --no-stream      Disable streaming
-        \\  --rsi            One contrastive harness pass before the task (k=1, two candidates)
         \\  --session ID     Resume/save a named session (.zharness/sessions/)
         \\  --preset NAME    standard | minimal | ptc | creative
         \\  --sandbox MODE   native | process | none (shell policy + env allowlist)
@@ -2344,6 +2376,9 @@ fn printUsage() void {
         \\                   (sets sandbox + approval atomically)
         \\  --mcp "CMD"      Attach an MCP stdio server (repeatable, max 4;
         \\                   split on spaces — no quote handling)
+        \\
+        \\Flags (run):
+        \\  --rsi            One contrastive harness pass before the task (k=1, two candidates)
         \\
         \\Wired subsystems:
         \\  skills           <workspace>/skills + ~/.zharness/skills (SKILL.md)
@@ -2460,8 +2495,18 @@ pub const LoopOpts = struct {
     /// workspace directory). Storage (transcripts/checkpoints/logs) stays at
     /// cfg.cwd regardless; only AgentLoop/spawn/run_code/persona see this.
     exec_cwd: ?[]const u8 = null,
-    /// RSI probe only. Extension cwd and checkpoints follow `exec_cwd`, and
-    /// terminal shells are not registered. A real `zh run` leaves this false.
+    /// RSI probe only. Extension cwd and checkpoints follow `exec_cwd`.
+    /// Terminal shells, durable memory, schedules, the team task board,
+    /// questions to the user, nested agents, and unsandboxed helpers
+    /// (plugins, WASM, MCP, language servers) stay out of the probe.
+    /// Approval waits are skipped. Shell and git subprocesses use the
+    /// workspace-only sandbox: cannot read temp siblings, `/var/tmp`, `/Users`,
+    /// `/home`, `/root`, `/Volumes`, or `/var/folders`. The probe directory and the user
+    /// project's `.git` stay readable, except `config`, `hooks`, and
+    /// `credentials`. Git in the probe uses a private config in the isolate
+    /// and can still resolve HEAD. No `ZHARNESS_` environment. Job
+    /// tools and Cordis stay out: a probe cannot kill background work or
+    /// run host code in this process. A real `zh run` leaves this false.
     isolate: bool = false,
     /// Opt-in contrastive harness pass. Only `zh run` sets this.
     rsi: bool = false,
@@ -2484,6 +2529,7 @@ fn buildLoop(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts) !Bui
     errdefer tools.deinit();
     tools.present_order = opts.tool_order;
     try tool_reg.registerBuiltins(tools);
+    if (opts.isolate) scrubIsolatedTools(tools);
 
     // ── skills: workspace `skills/` first, then ~/.zharness/skills ────────
     var skills_reg: ?*skill_mod.SkillRegistry = null;
@@ -2517,12 +2563,13 @@ fn buildLoop(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts) !Bui
     }
 
     // ── persistent memory at ~/.zharness/memory ───────────────────────────
+    // Probes must not write the user's durable facts.
     var memory_store: ?*mem_persistent.PersistentStore = null;
     errdefer if (memory_store) |m| {
         m.deinit();
         alloc.destroy(m);
     };
-    {
+    if (!opts.isolate) {
         if (homeDir()) |home| {
             const dir = try std.fmt.allocPrint(alloc, "{s}/.zharness/memory", .{home});
             defer alloc.free(dir);
@@ -2590,6 +2637,7 @@ fn buildLoop(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts) !Bui
         .session_id = opts.session_id,
         .approval_mode = cfg.approval_mode,
         .isolate = opts.isolate,
+        .protect_reads = if (opts.isolate) cfg.cwd else "",
     };
     const ext_iface = try alloc.create(agent.Extensions);
     errdefer alloc.destroy(ext_iface);
@@ -2600,6 +2648,7 @@ fn buildLoop(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts) !Bui
     try registerExtensionTools(tools, .{
         .skills = skills_reg != null,
         .memory = memory_store != null,
+        .cordis = !opts.isolate,
     });
 
     // ── web tools (dev.md §XI): web_fetch / web_search ────────────────────
@@ -2607,28 +2656,38 @@ fn buildLoop(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts) !Bui
 
     // spawn_agent (dev.md §XVIII) — schema registered now; the executor slot
     // is wired right after the chat client exists below.
-    try tools.register(spawn_agent.definition);
-    try tools.register(spawn_agent.teammate_definition);
+    // spawn_agent and ask_user park on a person or start another agent.
+    // Probes stay inside this loop.
+    if (!opts.isolate) {
+        try tools.register(spawn_agent.definition);
+        try tools.register(spawn_agent.teammate_definition);
+    }
     try tools.register(run_code.definition);
-    try tools.register(ask_user.definition);
-    // Upstream alias — canonical is ask_user_question (advertise both,
-    // document canonical). Keep alias for backward compatibility.
-    if (!tools.contains(ask_user.canonical_definition.name)) {
-        try tools.register(ask_user.canonical_definition);
+    if (!opts.isolate) {
+        try tools.register(ask_user.definition);
+        // Upstream alias — canonical is ask_user_question (advertise both,
+        // document canonical). Keep alias for backward compatibility.
+        if (!tools.contains(ask_user.canonical_definition.name)) {
+            try tools.register(ask_user.canonical_definition);
+        }
     }
     try tool_attachments.registerAttachments(tools);
     try present_mod.register(tools);
-    try jobs_tool.register(tools);
+    // job_kill settles the process-wide registry. Probes must not see or
+    // stop the user's background work.
+    if (!opts.isolate) try jobs_tool.register(tools);
     try read_image_mod.register(tools);
     if (!opts.isolate) try terminal_mod.register(tools);
     try session_query.register(tools);
-    try schedule_mod.register(tools);
-    try lsp_tool.register(tools);
-    try team_task.register(tools);
-    try agents_tool.register(tools);
+    if (!opts.isolate) try schedule_mod.register(tools);
+    if (!opts.isolate) try lsp_tool.register(tools);
+    if (!opts.isolate) try team_task.register(tools);
+    if (!opts.isolate) try agents_tool.register(tools);
     try session_events.register(tools);
-    g_ask_storage = .{ .publish = publishAskFrame, .store = questions.sharedStore() catch null };
-    ask_user.setAskCtx(&g_ask_storage);
+    if (!opts.isolate) {
+        g_ask_storage = .{ .publish = publishAskFrame, .store = questions.sharedStore() catch null };
+        ask_user.setAskCtx(&g_ask_storage);
+    }
 
     // ── dynamic Cordis (docs/dynamic-cordis-spec.md §9): lifecycle wiring.
     // Tool schemas are registered by registerExtensionTools above; here we
@@ -2637,14 +2696,19 @@ fn buildLoop(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts) !Bui
     // visible to connected pages and vice versa) and the owning session id.
     // Headless runs (CLI: empty session id) get an approval budget because no
     // page can ever resolve cordis/request-run — the wait would never end.
-    if (apiproxy.sharedDynamicLifecycle()) |lc| {
-        if (opts.session_id.len == 0) lc.approval_timeout_ms = 30_000;
-        g_cordis_deps = .{ .lc = lc, .session_id = opts.session_id };
-        preset_tools.setCordisCtx(&g_cordis_deps);
-    } else |_| {}
+    // Probes must not create or attach the process-global lifecycle.
+    // cordis_run executes host code in this process, outside Seatbelt.
+    if (!opts.isolate) {
+        if (apiproxy.sharedDynamicLifecycle()) |lc| {
+            if (opts.session_id.len == 0) lc.approval_timeout_ms = 30_000;
+            g_cordis_deps = .{ .lc = lc, .session_id = opts.session_id };
+            preset_tools.setCordisCtx(&g_cordis_deps);
+        } else |_| {}
+    }
 
-    // ── native plugins (dev.md §XXV–XXVI): best-effort discovery ──────────
-    {
+    // ── native plugins. Probes skip them: a plugin runs in-process and can
+    // write paths the seatbelt never sees.
+    if (!opts.isolate) {
         const p = try alloc.create(plugin_loader.PluginRegistry);
         p.* = plugin_loader.PluginRegistry.init(alloc);
         p.loadDefaultDirs(ctx.io(), cfg.cwd);
@@ -2662,12 +2726,12 @@ fn buildLoop(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts) !Bui
         }
     }
 
-    // ── WASM plugins (dev.md §XII L2): best-effort discovery ──────────────
+    // ── WASM plugins. Same reason as native plugins.
     errdefer if (wasm_reg) |w| {
         w.deinit();
         alloc.destroy(w);
     };
-    {
+    if (!opts.isolate) {
         const w = try alloc.create(wasm_loader.WasmRegistry);
         w.* = wasm_loader.WasmRegistry.init(alloc);
         w.loadDefaultDirs(ctx.io(), cfg.cwd);
@@ -2698,7 +2762,7 @@ fn buildLoop(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts) !Bui
         if (mcp_clients.len > 0) alloc.free(mcp_clients);
         mcp_bridge.clearInstances();
     }
-    if (opts.mcp_cmds.len > 0) {
+    if (!opts.isolate and opts.mcp_cmds.len > 0) {
         const clients = try alloc.alloc(*mcp_mod.McpClient, opts.mcp_cmds.len);
         mcp_clients = clients;
         var n: usize = 0;
@@ -2831,7 +2895,7 @@ fn buildLoop(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts) !Bui
     // Code Mode (run_code) wiring
     const rc_deps = try alloc.create(run_code.Deps);
     errdefer alloc.destroy(rc_deps);
-    rc_deps.* = .{ .io = ctx.io(), .cwd = run_cwd, .sandbox_mode = cfg.sandbox_mode };
+    rc_deps.* = .{ .io = ctx.io(), .cwd = run_cwd, .sandbox_mode = cfg.sandbox_mode, .protect_reads = if (opts.isolate) cfg.cwd else "" };
     run_code.setCtx(rc_deps);
     errdefer run_code.clearCtx();
 
@@ -2888,6 +2952,7 @@ fn buildLoop(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts) !Bui
         .reasoning_effort = cfg.reasoning_effort,
         .stream = cfg.stream,
         .sandbox_mode = cfg.sandbox_mode,
+        .protect_reads = if (opts.isolate) cfg.cwd else "",
         .compact_threshold = cfg.compact_threshold,
         .compact_keep_recent = cfg.compact_keep_recent,
         .permission_preset = sandbox_mod.presetForSandboxModeName(cfg.sandbox_mode.asStr()),
@@ -2931,11 +2996,60 @@ fn runFailed(state: agent.AgentState) bool {
     return state == .failed;
 }
 
+fn isolateDeniesTool(name: []const u8) bool {
+    return schedule_mod.isScheduleTool(name) or team_task.isTeamTaskTool(name) or ask_user.isAskUserTool(name) or agents_tool.isAgentTool(name) or std.mem.eql(u8, name, "spawn_agent") or std.mem.eql(u8, name, "spawn_teammate");
+}
+
+fn sandboxForProbe() config.Config.SandboxMode {
+    return .probe;
+}
+
+fn scrubIsolatedTools(reg: *tool_reg.ToolRegistry) void {
+    _ = reg.remove("git_commit");
+    _ = reg.remove("job_list");
+    _ = reg.remove("job_output");
+    _ = reg.remove("job_kill");
+}
+
 test "runFailed is true only for agent state failed" {
     try std.testing.expect(runFailed(.failed));
     try std.testing.expect(!runFailed(.completed));
     try std.testing.expect(!runFailed(.cancelled));
     try std.testing.expect(!runFailed(.idle));
+}
+
+test "isolated probes deny tools that wait or leave the loop" {
+    try std.testing.expect(isolateDeniesTool("schedule_create"));
+    try std.testing.expect(isolateDeniesTool("team_task_create"));
+    try std.testing.expect(isolateDeniesTool("ask_user"));
+    try std.testing.expect(isolateDeniesTool("ask_user_question"));
+    try std.testing.expect(isolateDeniesTool("spawn_agent"));
+    try std.testing.expect(isolateDeniesTool("spawn_teammate"));
+    try std.testing.expect(isolateDeniesTool("wait_agent"));
+    try std.testing.expect(isolateDeniesTool("interrupt_agent"));
+    try std.testing.expect(isolateDeniesTool("send_message"));
+    try std.testing.expect(!isolateDeniesTool("file_read"));
+}
+
+test "probes confine shell even when the user sandbox is off" {
+    try std.testing.expectEqual(config.Config.SandboxMode.probe, sandboxForProbe());
+}
+
+test "isolated probe registry drops git_commit" {
+    const alloc = std.testing.allocator;
+    var reg = try tool_reg.ToolRegistry.init(alloc);
+    defer reg.deinit();
+    try tool_reg.registerBuiltins(&reg);
+    try jobs_tool.register(&reg);
+    try std.testing.expect(reg.contains("git_commit"));
+    try std.testing.expect(reg.contains("job_kill"));
+    scrubIsolatedTools(&reg);
+    try std.testing.expect(!reg.contains("git_commit"));
+    try std.testing.expect(!reg.contains("job_list"));
+    try std.testing.expect(!reg.contains("job_output"));
+    try std.testing.expect(!reg.contains("job_kill"));
+    try std.testing.expect(reg.contains("git_status"));
+    try std.testing.expect(reg.contains("file_write"));
 }
 
 /// Run one agent task end-to-end and return the final answer (caller frees).
@@ -2946,6 +3060,12 @@ test "runFailed is true only for agent state failed" {
 /// `run_failed`, when non-null, is set after `loop.run` returns. A model
 /// failure still yields the answer text; callers that pass null keep treating
 /// that text as a normal result.
+const RunFactsOut = struct {
+    tool_names: []u8,
+    errors: usize,
+    truncated: bool,
+};
+
 fn agentRunOnce(
     alloc: std.mem.Allocator,
     cfg: *config.Config,
@@ -2953,6 +3073,7 @@ fn agentRunOnce(
     prompt: []const u8,
     session_id: ?[]const u8,
     run_failed: ?*bool,
+    facts: ?*RunFactsOut,
 ) ![]const u8 {
     var built = try buildLoop(alloc, cfg, opts);
     defer built.deinit(alloc);
@@ -2964,9 +3085,10 @@ fn agentRunOnce(
     if (built.lext.working) |wm| wm.set("task", prompt) catch {};
 
     // Observability for this run (dev.md §XXX): JSONL envelopes land in
-    // .zharness/logs/events.jsonl; failures never break the turn.
-    obsBegin(alloc, io, session_id orelse "adhoc");
-    defer obsEnd(alloc);
+    // .zharness/logs/events.jsonl; failures never break the turn. Probes skip
+    // it so the user workspace log stays untouched.
+    if (!opts.isolate) obsBegin(alloc, io, session_id orelse "adhoc");
+    defer if (!opts.isolate) obsEnd(alloc);
 
     // Optional named session: load any prior transcript and seed the loop so
     // the run continues the conversation.
@@ -3007,6 +3129,16 @@ fn agentRunOnce(
 
     const answer = try built.loop.run(prompt);
     if (run_failed) |slot| slot.* = runFailed(built.ag.state);
+    if (facts) |slot| {
+        slot.* = .{
+            .tool_names = alloc.dupe(u8, built.loop.trace.names.items) catch |err| {
+                alloc.free(answer);
+                return err;
+            },
+            .errors = built.loop.trace.errors,
+            .truncated = built.loop.trace.truncated,
+        };
+    }
 
     // Token accounting: provider-reported usage summed across the turns.
     const usage = built.loop.usageTotals();
@@ -3040,7 +3172,7 @@ fn runTask(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts, prompt
 }
 
 fn runBaseline(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts, prompt: []const u8, session_id: ?[]const u8) !void {
-    const answer = try agentRunOnce(alloc, cfg, opts, prompt, session_id, null);
+    const answer = try agentRunOnce(alloc, cfg, opts, prompt, session_id, null, null);
     defer alloc.free(answer);
     // onEvent already printed the final answer; trailing newline for `run`.
     if (session_id) |sid| {
@@ -3050,6 +3182,10 @@ fn runBaseline(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts, pr
 }
 
 const rsi_copy_cap: usize = 16 * 1024 * 1024;
+
+/// Propose, probe, and judge stay on the same model with a short effort.
+/// The real run restores `cfg.reasoning_effort`.
+const rsi_search_effort = "low";
 
 var rsi_probe_seq = std.atomic.Value(u32).init(0);
 
@@ -3065,63 +3201,18 @@ const RsiRun = struct {
     enabled: []const []const u8,
     pair: ?rsi_patch.CandidatePair = null,
     answers: std.ArrayList([]const u8) = .empty,
-};
-
-const PatchSig = struct {
-    kind: []const u8,
-    sig: []const u8,
-    owned: ?[]u8 = null,
-
-    fn deinit(self: PatchSig, alloc: std.mem.Allocator) void {
-        if (self.owned) |s| alloc.free(s);
-    }
+    tool_names: std.ArrayList([]const u8) = .empty,
 };
 
 fn rsiLog(what: []const u8, err: anyerror) void {
     std.debug.print("rsi: {s}: {s}\n", .{ what, @errorName(err) });
 }
 
-fn patchSignature(alloc: std.mem.Allocator, candidate: rsi_patch.Patch) !PatchSig {
-    switch (candidate) {
-        .retry_policy => |policy| return .{
-            .kind = "retry_policy",
-            .sig = @tagName(policy),
-        },
-        .tool_order => |names| {
-            var buf: std.ArrayList(u8) = .empty;
-            errdefer buf.deinit(alloc);
-            for (names, 0..) |name, i| {
-                if (i != 0) try buf.append(alloc, ',');
-                try buf.appendSlice(alloc, name);
-            }
-            const owned = try buf.toOwnedSlice(alloc);
-            return .{ .kind = "tool_order", .sig = owned, .owned = owned };
-        },
-        .append_instruction => |text| return .{
-            .kind = "append_instruction",
-            .sig = text[0..@min(text.len, 80)],
-        },
-        .prepend_checklist => |steps| {
-            var buf: std.ArrayList(u8) = .empty;
-            errdefer buf.deinit(alloc);
-            for (steps, 0..) |step, i| {
-                if (i != 0) try buf.append(alloc, ' ');
-                try buf.appendSlice(alloc, step);
-            }
-            const full = try buf.toOwnedSlice(alloc);
-            if (full.len <= 80) return .{ .kind = "prepend_checklist", .sig = full, .owned = full };
-            const cut = try alloc.dupe(u8, full[0..80]);
-            alloc.free(full);
-            return .{ .kind = "prepend_checklist", .sig = cut, .owned = cut };
-        },
-    }
-}
-
 fn rsiAppend(
     meta: *rsi_store.MetaStore,
     io: std.Io,
     tag: rsi_patch.Tag,
-    sig: PatchSig,
+    sig: rsi_store.Signature,
     outcome: rsi_store.Outcome,
 ) void {
     meta.append(io, .{
@@ -3132,6 +3223,23 @@ fn rsiAppend(
     }) catch |e| rsiLog("meta append", e);
 }
 
+fn rsiFinish(
+    alloc: std.mem.Allocator,
+    stacks: *rsi_store.StackStore,
+    meta: *rsi_store.MetaStore,
+    io: std.Io,
+    cwd: []const u8,
+    tag: rsi_patch.Tag,
+    candidate: rsi_patch.Patch,
+    keep: bool,
+) void {
+    const done = rsi_store.finishRun(alloc, stacks, meta, io, tag, candidate, keep);
+    if (done.push_err) |err| rsiLog("stack push", err);
+    if (done.sig_err) |err| rsiLog("signature", err);
+    if (done.meta_err) |err| rsiLog("meta append", err);
+    if (done.stack_saved) rsiWriteLast(alloc, io, cwd, tag, candidate, true);
+}
+
 fn rsiWriteLast(
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -3140,7 +3248,7 @@ fn rsiWriteLast(
     candidate: rsi_patch.Patch,
     stable: bool,
 ) void {
-    var sig = patchSignature(alloc, candidate) catch |e| {
+    var sig = rsi_store.signature(alloc, candidate) catch |e| {
         rsiLog("signature", e);
         return;
     };
@@ -3225,7 +3333,7 @@ fn rsiComplete(rsi: *RsiRun, alloc: std.mem.Allocator, system_prompt: []const u8
         .messages = &messages,
         .tools_json = "",
         .system_prompt = system_prompt,
-        .reasoning_effort = if (rsi.cfg.reasoning_effort.len > 0) rsi.cfg.reasoning_effort else null,
+        .reasoning_effort = rsi_search_effort,
         .stream = false,
     });
     defer resp.deinit(alloc);
@@ -3241,6 +3349,19 @@ fn rsiPropose(ctx: *anyopaque, alloc: std.mem.Allocator, prompt: []const u8, tag
     try user.appendSlice(alloc, prompt);
     try user.appendSlice(alloc, "\n\nTag: ");
     try user.appendSlice(alloc, tag.asStr());
+    if (rsi.stack.len > 0) {
+        try user.appendSlice(alloc, "\n\nStanding harness (kind and signature only):\n");
+        for (rsi.stack) |item| {
+            var sig = rsi_store.signature(alloc, item) catch |err| {
+                rsiLog("signature", err);
+                continue;
+            };
+            defer sig.deinit(alloc);
+            const line = try std.fmt.allocPrint(alloc, "- {s} {s}\n", .{ sig.kind, sig.sig });
+            defer alloc.free(line);
+            try user.appendSlice(alloc, line);
+        }
+    }
     if (rsi.hints.len > 0) {
         try user.appendSlice(alloc, "\n\nRecall (kind and signature only):\n");
         for (rsi.hints) |hint| {
@@ -3259,17 +3380,12 @@ fn rsiPropose(ctx: *anyopaque, alloc: std.mem.Allocator, prompt: []const u8, tag
 
 fn rsiJudge(ctx: *anyopaque, alloc: std.mem.Allocator, a: ?rsi_driver.Trace, b: ?rsi_driver.Trace) anyerror![]const u8 {
     const rsi: *RsiRun = @ptrCast(@alignCast(ctx));
-    var user: std.ArrayList(u8) = .empty;
-    defer user.deinit(alloc);
-    try user.appendSlice(alloc, "Probe A:\n");
-    try user.appendSlice(alloc, if (a) |trace| trace.final_text else "(none)");
-    try user.appendSlice(alloc, "\n\nProbe B:\n");
-    try user.appendSlice(alloc, if (b) |trace| trace.final_text else "(none)");
-    return rsiComplete(rsi, alloc, rsi_driver.judge_prompt, user.items);
+    const user = try rsi_driver.renderJudgeUser(alloc, rsi.prompt, a, b);
+    defer alloc.free(user);
+    return rsiComplete(rsi, alloc, rsi_driver.judge_prompt, user);
 }
 
 fn rsiProbe(ctx: *anyopaque, alloc: std.mem.Allocator, patch_index: usize, turns: usize) anyerror!rsi_driver.Trace {
-    _ = turns;
     const rsi: *RsiRun = @ptrCast(@alignCast(ctx));
     const dest = try std.fmt.allocPrint(alloc, "/tmp/zh_rsi_{d}_{d}", .{
         std.c.getpid(), rsi_probe_seq.fetchAdd(1, .monotonic),
@@ -3309,21 +3425,46 @@ fn rsiProbe(ctx: *anyopaque, alloc: std.mem.Allocator, patch_index: usize, turns
     probe_opts.tool_order = overlay.tool_order;
 
     const saved_turns = rsi.cfg.max_turns;
-    rsi.cfg.max_turns = rsi.cfg.rsi_probe_turns;
-    defer rsi.cfg.max_turns = saved_turns;
+    const saved_stream = rsi.cfg.stream;
+    const saved_effort = rsi.cfg.reasoning_effort;
+    const saved_sandbox = rsi.cfg.sandbox_mode;
+    rsi.cfg.max_turns = if (turns == 0) rsi.cfg.rsi_probe_turns else turns;
+    rsi.cfg.stream = false;
+    rsi.cfg.reasoning_effort = rsi_search_effort;
+    // Shell in a probe may write only the isolate directory. The caller's
+    // sandbox_mode is restored before the real run.
+    rsi.cfg.sandbox_mode = sandboxForProbe();
+    defer {
+        rsi.cfg.max_turns = saved_turns;
+        rsi.cfg.stream = saved_stream;
+        rsi.cfg.reasoning_effort = saved_effort;
+        rsi.cfg.sandbox_mode = saved_sandbox;
+    }
 
     var probe_failed = false;
-    const answer = agentRunOnce(alloc, rsi.cfg, probe_opts, rsi.prompt, null, &probe_failed) catch return error.ProbeFailed;
+    var facts = RunFactsOut{ .tool_names = &.{}, .errors = 0, .truncated = false };
+    const answer = agentRunOnce(alloc, rsi.cfg, probe_opts, rsi.prompt, null, &probe_failed, &facts) catch {
+        alloc.free(facts.tool_names);
+        return error.ProbeFailed;
+    };
     if (probe_failed) {
+        alloc.free(facts.tool_names);
         alloc.free(answer);
         return error.ProbeFailed;
     }
-    errdefer alloc.free(answer);
-    try rsi.answers.append(alloc, answer);
+    rsi.answers.append(alloc, answer) catch |err| {
+        alloc.free(answer);
+        alloc.free(facts.tool_names);
+        return err;
+    };
+    rsi.tool_names.append(alloc, facts.tool_names) catch |err| {
+        alloc.free(facts.tool_names);
+        return err;
+    };
     return .{
-        .tool_names = "",
-        .errors = 0,
-        .truncated = false,
+        .tool_names = facts.tool_names,
+        .errors = facts.errors,
+        .truncated = facts.truncated,
         .final_text = answer,
     };
 }
@@ -3350,6 +3491,7 @@ fn runTaskRsi(
     var ctx = try cordis.Context.init(alloc);
     defer ctx.deinit();
     const io = ctx.io();
+    rsi_driver.reapStaleIsolates(alloc, io, opts.exec_cwd orelse cfg.cwd);
 
     const dir = try std.fmt.allocPrint(alloc, "{s}/.zharness/rsi", .{home});
     defer alloc.free(dir);
@@ -3398,6 +3540,8 @@ fn runTaskRsi(
     defer {
         for (rsi.answers.items) |answer| alloc.free(answer);
         rsi.answers.deinit(alloc);
+        for (rsi.tool_names.items) |names| alloc.free(names);
+        rsi.tool_names.deinit(alloc);
     }
 
     // real_run_ok is optimistic so a winner's Decision.push is true. A later
@@ -3434,7 +3578,7 @@ fn runTaskRsi(
     if (decision.meta == .loss_both) {
         if (rsi.pair) |pair| {
             for (pair.accepted) |cand| {
-                var sig = patchSignature(alloc, cand) catch |err| {
+                var sig = rsi_store.signature(alloc, cand) catch |err| {
                     rsiLog("signature", err);
                     continue;
                 };
@@ -3446,15 +3590,8 @@ fn runTaskRsi(
     if (selected) |candidate| rsiWriteLast(alloc, io, cfg.cwd, tag, candidate, false);
 
     var run_failed = false;
-    const answer = agentRunOnce(alloc, cfg, run_opts, prompt, session_id, &run_failed) catch |err| {
-        if (selected) |candidate| {
-            var sig = patchSignature(alloc, candidate) catch |sig_err| {
-                rsiLog("signature", sig_err);
-                return err;
-            };
-            defer sig.deinit(alloc);
-            rsiAppend(&meta, io, tag, sig, .loss);
-        }
+    const answer = agentRunOnce(alloc, cfg, run_opts, prompt, session_id, &run_failed, null) catch |err| {
+        if (selected) |candidate| rsiFinish(alloc, &stacks, &meta, io, cfg.cwd, tag, candidate, false);
         return err;
     };
     defer alloc.free(answer);
@@ -3462,26 +3599,9 @@ fn runTaskRsi(
     // A failed model turn returns its error text with state `.failed`. That
     // is a loss: keep the pre-run last.json at stable false and show the text.
     if (run_failed) {
-        if (selected) |candidate| {
-            if (patchSignature(alloc, candidate)) |sig_ok| {
-                var sig = sig_ok;
-                defer sig.deinit(alloc);
-                rsiAppend(&meta, io, tag, sig, .loss);
-            } else |err| rsiLog("signature", err);
-        }
+        if (selected) |candidate| rsiFinish(alloc, &stacks, &meta, io, cfg.cwd, tag, candidate, false);
     } else if (decision.push) {
-        if (selected) |candidate| {
-            var stack_saved = false;
-            if (stacks.push(io, tag, candidate)) {
-                stack_saved = true;
-            } else |err| rsiLog("stack push", err);
-            if (patchSignature(alloc, candidate)) |sig_ok| {
-                var sig = sig_ok;
-                defer sig.deinit(alloc);
-                rsiAppend(&meta, io, tag, sig, .win);
-            } else |err| rsiLog("signature", err);
-            if (stack_saved) rsiWriteLast(alloc, io, cfg.cwd, tag, candidate, true);
-        }
+        if (selected) |candidate| rsiFinish(alloc, &stacks, &meta, io, cfg.cwd, tag, candidate, true);
     }
 
     if (session_id) |sid| {

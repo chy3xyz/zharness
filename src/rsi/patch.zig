@@ -29,9 +29,28 @@ pub fn classifyTag(prompt: []const u8) Tag {
         .{ .needle = "edit", .tag = .code_edit },
     };
     for (rules) |rule| {
-        if (containsIgnoreCase(prompt, rule.needle)) return rule.tag;
+        if (containsWordIgnoreCase(prompt, rule.needle)) return rule.tag;
     }
     return .other;
+}
+
+fn isWordChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+/// Substring match that requires a non-word boundary on both sides so
+/// `latest` does not hit `test` and `editor` does not hit `edit`.
+fn containsWordIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (!windowEqualsIgnoreCase(haystack[i..][0..needle.len], needle)) continue;
+        const left_ok = i == 0 or !isWordChar(haystack[i - 1]);
+        const right_ok = i + needle.len == haystack.len or !isWordChar(haystack[i + needle.len]);
+        if (left_ok and right_ok) return true;
+    }
+    return false;
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -616,6 +635,9 @@ test "classifyTag picks the first closed-vocabulary hit" {
     try std.testing.expectEqual(Tag.debug, classifyTag("DEBUG"));
     try std.testing.expectEqual(Tag.refactor, classifyTag("ReFactor"));
     try std.testing.expectEqual(Tag.code_edit, classifyTag("EDIT"));
+
+    try std.testing.expectEqual(Tag.other, classifyTag("latest build"));
+    try std.testing.expectEqual(Tag.other, classifyTag("open the editor"));
 }
 
 test "parseCandidates accepts two typed patches and drops the rest" {

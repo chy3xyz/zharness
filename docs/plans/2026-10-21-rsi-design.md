@@ -8,7 +8,7 @@ RSI 在这里指 Recursive Self-Improvement（递归自我改进），来自 Har
 
 - 两层都做。内层是一次 Propose-Probe-Compose。外层是按任务标签沉淀的元记忆和常驻补丁栈。
 - 默认关闭。`zh run --rsi` 或 `~/.zharness/config.toml` 的 `[agent] rsi = true` 才进入这条链。
-- k = 1，候选数 = 2，都是常量。Probe 回合上限来自 `[agent] rsi_probe_turns`，默认 4。
+- k = 1，候选数 = 2，都是常量。Probe 回合上限来自 `[agent] rsi_probe_turns`，默认 2。提议、探测和评判用 `low` 推理强度；正式运行仍用配置里的 `reasoning_effort`。
 - Probe 在隔离目录里用现有 `AgentLoop` 真跑。git 仓库用 `git worktree add --detach`。非 git 目录做有大小上限的副本，跳过 `.git`、`node_modules`、`zig-out`、`.zig-cache`、`.zharness`。
 - 对比结论可以是补丁 A、补丁 B，或保持基线。基线不再单独跑一轮。
 - `AgentLoop` 的状态机不改。沙箱模式和审批模式补丁改不到。
@@ -21,7 +21,7 @@ RSI 在这里指 Recursive Self-Improvement（递归自我改进），来自 Har
 2. **回忆。** 读 `~/.zharness/rsi/meta.jsonl`，聚合成「标签 + 种类 + 签名 → 胜/负」。该标签上 `losses >= wins + 2` 的签名不再当作先验。Propose 最多看到 3 条赢多输少的提示，内容是种类和签名，不是旧附录全文。
 3. **载入常驻栈。** `~/.zharness/rsi/stacks/<tag>.json`，最多 4 层补丁。这是该标签的起点脚手架。
 4. **Propose。** 一次模型调用，只接受两个类型化补丁。安全过滤失败的丢掉。两个都丢掉则用基线（常驻栈、无新增量）跑正式任务，不写元记忆。
-5. **Probe。** 每个通过过滤的补丁叠在常驻栈上，在隔离目录里跑至多 `rsi_probe_turns` 回合。不写用户会话。留下轨迹摘要：工具名顺序、错误数、是否触顶、截断后的最终文本。目录在摘要到手后删除。
+5. **Probe。** 每个通过过滤的补丁叠在常驻栈上，在隔离目录里跑至多 `rsi_probe_turns` 回合。不写用户会话。shell 和 git 子进程只能写隔离目录。不能读临时目录里的其他文件、`/var/tmp`、`/Users`、`/home`、`/root`、`/Volumes` 和 `/var/folders`；隔离目录和项目的 `.git` 除外，但 `.git` 里的 `config`、`hooks` 和 `credentials` 不能读。探测里的 git 改用隔离目录中的私有配置，HEAD 和对象仍然能解析。被关掉的目录可以查找，里面的文件内容读不到。探测进程不继承 `ZHARNESS_` 环境变量。探测不列出、也不终止进程里的后台任务，也不执行 `cordis_*`。探测里的 `web_fetch` 和 `web_search` 走同一套工作区沙箱。`web_fetch` 的 curl 不读 `~/.curlrc`，重定向也不能落到 `file://`。文件读写、搜索、读图、会话 id，以及 `web_fetch` 的 `file://`，都不能越出隔离目录。`grep` 和 `glob` 用 NUL 分隔文件名，解析后仍离开工作区的路径直接丢掉。会话 id 只允许字母、数字、`_` 和 `-`。没有 Seatbelt 或 bwrap 时这些子进程直接拒绝。插件、WASM、MCP 和语言服务器不进探测。留下轨迹摘要：工具名顺序、错误数、是否触顶、截断后的最终文本。目录在摘要到手后删除。进程中途退出时，下一次 `zh run --rsi` 会删掉 `/tmp` 里 pid 已经不在的 `zh_rsi_<pid>_<序号>`。当前仓库里对应的 worktree 登记也会卸掉，即使那个目录已经不在。当前进程自己的隔离目录不动。
 6. **对比。** 一次模型调用，读两份摘要，输出 `a`、`b` 或 `baseline`。
 7. **Compose。** 胜者增量叠到正式运行的 system prompt 上；若种类是 `tool_order`，同时重排发给模型的工具 JSON。调度表不动。然后才在用户工作区跑真正的任务。
 8. **沉淀。** 正式运行没有硬失败，才把胜者压入该标签的栈（超过 4 层丢掉最旧的），并追加一条 `win`。硬失败则不压栈，追加一条 `loss`。对比选了基线时栈不动，两条候选各记一条 `loss`。工作区 `<cwd>/.zharness/rsi/last.json` 只记录这次实际使用的覆盖层，不改 `.zharness/instructions/`。

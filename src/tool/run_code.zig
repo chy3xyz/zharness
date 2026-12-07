@@ -87,6 +87,8 @@ pub const Deps = struct {
     cwd: []const u8,
     /// Shell-tool sandbox level forwarded to builtin.execute (dev.md §XII).
     sandbox_mode: config.Config.SandboxMode = .native,
+    /// User project a probe must not read. Empty outside a probe.
+    protect_reads: []const u8 = "",
 };
 
 // ── registry-facing definition (matches registry schema style) ─────────────
@@ -502,6 +504,7 @@ pub fn execute(alloc: std.mem.Allocator, call: ToolCall) !ToolResult {
                 deps.cwd,
                 .{ .name = step.tool, .arguments = resolved_args },
                 deps.sandbox_mode,
+                deps.protect_reads,
             ) catch |e| blk: {
                 break :blk builtin_tools.ToolResult{
                     .success = false,

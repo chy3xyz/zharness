@@ -41,7 +41,7 @@ pub const Config = struct {
     /// Opt-in contrastive harness pass for `zh run`. Default off.
     rsi: bool = false,
     /// Turn cap for each RSI probe. The real task keeps `max_turns`.
-    rsi_probe_turns: usize = 4,
+    rsi_probe_turns: usize = 2,
     /// Context-compaction character budget for the whole transcript. When the
     /// summed `content` lengths reach this, older messages collapse into one
     /// summary (see agent/compaction.zig). 0 disables compaction.
@@ -65,10 +65,14 @@ pub const Config = struct {
         native,
         process,
         none,
+        /// RSI probe only. Not a config spelling. Shell writes stay inside
+        /// the probe directory.
+        probe,
 
         pub fn fromString(s: []const u8) SandboxMode {
             if (std.mem.eql(u8, s, "native")) return .native;
             if (std.mem.eql(u8, s, "none")) return .none;
+            if (std.mem.eql(u8, s, "probe")) return .probe;
             return .process;
         }
         pub fn asStr(self: SandboxMode) []const u8 {
@@ -76,6 +80,7 @@ pub const Config = struct {
                 .native => "native",
                 .process => "process",
                 .none => "none",
+                .probe => "probe",
             };
         }
     };
@@ -837,7 +842,7 @@ test "agent rsi_probe_turns loads from toml and missing keys stay at defaults" {
     var defaults = try loadFromSnapshot(alloc, .{});
     defer defaults.deinit();
     try std.testing.expect(!defaults.rsi);
-    try std.testing.expectEqual(@as(usize, 4), defaults.rsi_probe_turns);
+    try std.testing.expectEqual(@as(usize, 2), defaults.rsi_probe_turns);
 }
 
 test "toml raw json value round trips verbatim" {

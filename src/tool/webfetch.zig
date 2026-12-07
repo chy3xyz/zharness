@@ -25,6 +25,8 @@ const clib = @import("../clib.zig");
 const builtin_tools = @import("builtin.zig");
 const registry_mod = @import("registry.zig");
 const web_provider = @import("../web/provider.zig");
+const sandbox_mod = @import("../sandbox/sandbox.zig");
+const sandbox_native = @import("../sandbox/native.zig");
 
 pub const ToolCall = builtin_tools.ToolCall;
 pub const ToolResult = builtin_tools.ToolResult;
@@ -104,19 +106,29 @@ pub fn registerWebTools(reg: *registry_mod.ToolRegistry) !void {
 }
 
 /// Dispatch a tool call to a web executor (mirror of builtin.execute's shape).
-/// `cwd` exists for signature parity with the other executors; web tools do
-/// not touch the workspace filesystem.
+/// `file://` URLs are read only when the path stays inside `cwd`.
 pub fn execute(alloc: std.mem.Allocator, cwd: []const u8, call: ToolCall) !ToolResult {
-    _ = cwd;
-    if (std.mem.eql(u8, call.name, "web_fetch")) return webFetch(alloc, call);
-    if (std.mem.eql(u8, call.name, "web_search")) return webSearch(alloc, call);
-    // err_msg must be allocator-owned: callers release results via freeResult.
+    return executeGuarded(alloc, cwd, call, .{});
+}
+
+/// Probe network guard. `isolate` runs curl inside the workspace-only
+/// sandbox so it cannot read temp siblings, `/Users`, `/Volumes`, or
+/// `/var/folders`. `protect_reads` is the user project; its `.git` stays
+/// readable.
+pub const NetGuard = struct {
+    isolate: bool = false,
+    protect_reads: []const u8 = "",
+};
+
+pub fn executeGuarded(alloc: std.mem.Allocator, cwd: []const u8, call: ToolCall, guard: NetGuard) !ToolResult {
+    if (std.mem.eql(u8, call.name, "web_fetch")) return webFetch(alloc, cwd, call, guard);
+    if (std.mem.eql(u8, call.name, "web_search")) return webSearch(alloc, cwd, call, guard);
     return failMsg(alloc, "unknown tool");
 }
 
 // ── web_fetch ───────────────────────────────────────────────────────────────
 
-fn webFetch(alloc: std.mem.Allocator, call: ToolCall) !ToolResult {
+fn webFetch(alloc: std.mem.Allocator, cwd: []const u8, call: ToolCall, guard: NetGuard) !ToolResult {
     var map = try parseArgs(alloc, call.arguments);
     defer freeArgs(alloc, &map);
     const url = map.get("url") orelse
@@ -124,38 +136,60 @@ fn webFetch(alloc: std.mem.Allocator, call: ToolCall) !ToolResult {
     if (!schemeAllowed(url))
         return failMsg(alloc, "url must start with http:// or https://");
 
+    var fetch_url: []const u8 = url;
+    var owned_url: ?[]u8 = null;
+    defer if (owned_url) |u| alloc.free(u);
+    if (std.mem.startsWith(u8, url, "file://")) {
+        const path = fileUrlPath(alloc, url) catch return failMsg(alloc, "bad file url");
+        defer alloc.free(path);
+        const confined = (try builtin_tools.confinePath(alloc, cwd, path)) orelse
+            return failMsg(alloc, "path is outside the workspace");
+        defer alloc.free(confined);
+        owned_url = try std.fmt.allocPrint(alloc, "file://{s}", .{confined});
+        fetch_url = owned_url.?;
+    }
+
     var max_bytes: usize = MaxFetchBytes;
     if (map.get("max_bytes")) |v| {
         max_bytes = std.fmt.parseInt(usize, std.mem.trim(u8, v, " "), 10) catch MaxFetchBytes;
     }
     if (max_bytes == 0) max_bytes = MaxFetchBytes;
 
-    // Route through the native provider seam when an active fetch provider is
-    // selected. The seam is additive: if no provider is active (or registry
-    // was cleared in tests), fall back to the direct curl path. ensureWebProviders
-    // seeds the two built-in providers (curl + duckduckgo) on first use so
-    // MVP keeps working without explicit init.
-    try ensureWebProviders(alloc);
-    if (web_provider.getActiveFetchProvider()) |p| {
-        return try p.fetchFn(p.ctx, alloc, url, max_bytes);
+    // Probes skip the provider seam and run curl inside the workspace sandbox.
+    if (!guard.isolate) {
+        try ensureWebProviders(alloc);
+        if (web_provider.getActiveFetchProvider()) |p| {
+            return try p.fetchFn(p.ctx, alloc, fetch_url, max_bytes);
+        }
     }
-    return fetchViaCurl(alloc, url, max_bytes);
+    return fetchViaCurlGuarded(alloc, cwd, fetch_url, max_bytes, guard);
 }
+
+/// `-q` is curl's first argument so `~/.curlrc` is ignored. `--proto-redir`
+/// keeps 30x targets on http(s); a redirect to `file://` would otherwise
+/// read the host. Fetch still allows an initial `file://` after the
+/// workspace check. Search does not.
+const curl_fetch_lead = "curl -q --silent --show-error --location --fail --proto =http,https,file --proto-redir =http,https --max-time 60 --max-filesize ";
+const curl_search_lead = "curl -q --silent --show-error --location --fail --proto =http,https --proto-redir =http,https --max-time 30 --get ";
 
 /// Core curl fetch implementation — shared by the direct path and the
 /// "curl" provider. Pure IO via curl/DuckDuckGo helpers; testable via file://.
 pub fn fetchViaCurl(alloc: std.mem.Allocator, url: []const u8, max_bytes: usize) !ToolResult {
+    return fetchViaCurlGuarded(alloc, "", url, max_bytes, .{});
+}
+
+fn fetchViaCurlGuarded(alloc: std.mem.Allocator, cwd: []const u8, url: []const u8, max_bytes: usize, guard: NetGuard) !ToolResult {
     // curl writes "<body>\n<<ZH_META>><content_type>\t<http_code>". A plain
     // sentinel is used because curl's -w only interprets \n/\r/\t escapes
     // (no \x01) across versions; lastIndexOf makes collisions harmless.
     var cmd: std.ArrayList(u8) = .empty;
     defer cmd.deinit(alloc);
-    try cmd.appendSlice(alloc, "curl --silent --show-error --location --fail --max-time 60 --max-filesize ");
+    try cmd.appendSlice(alloc, curl_fetch_lead);
     try cmd.print(alloc, "{d}", .{max_bytes});
     try cmd.appendSlice(alloc, " --write-out '\\n<<ZH_META>>%{content_type}\\t%{http_code}' -- ");
     try appendQuoted(alloc, &cmd, url);
 
-    const fetched = try runCapturing(alloc, cmd.items, max_bytes + 4096);
+    const fetched = try runCapturing(alloc, cwd, cmd.items, max_bytes + 4096, guard);
     defer alloc.free(fetched.output);
 
     const parts = splitFetchOutput(fetched.output);
@@ -231,12 +265,21 @@ fn contentTypeIsText(ct: []const u8) bool {
 }
 
 fn schemeAllowed(url: []const u8) bool {
-    // file:// stays allowed: zharness already grants the shell tool, so local
-    // reads grant no new privilege — and they let the fetch pipeline be
-    // exercised fully offline (tests rely on this).
+    // file:// is confined to the workspace before curl runs. Tests use it
+    // for an offline round trip.
     return std.mem.startsWith(u8, url, "http://") or
         std.mem.startsWith(u8, url, "https://") or
         std.mem.startsWith(u8, url, "file://");
+}
+
+fn fileUrlPath(alloc: std.mem.Allocator, url: []const u8) ![]u8 {
+    const rest = url["file://".len..];
+    const path_and_more = if (rest.len > 0 and rest[0] == '/') rest else blk: {
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return error.BadFileUrl;
+        break :blk rest[slash..];
+    };
+    const end = std.mem.indexOfAny(u8, path_and_more, "?#") orelse path_and_more.len;
+    return percentDecode(alloc, path_and_more[0..end]);
 }
 
 // ── web_search ──────────────────────────────────────────────────────────────
@@ -248,7 +291,7 @@ pub const SearchResult = struct {
 
 const duckduckgo_html_endpoint = "https://html.duckduckgo.com/html/";
 
-fn webSearch(alloc: std.mem.Allocator, call: ToolCall) !ToolResult {
+fn webSearch(alloc: std.mem.Allocator, cwd: []const u8, call: ToolCall, guard: NetGuard) !ToolResult {
     var map = try parseArgs(alloc, call.arguments);
     defer freeArgs(alloc, &map);
     const query = map.get("query") orelse
@@ -263,24 +306,30 @@ fn webSearch(alloc: std.mem.Allocator, call: ToolCall) !ToolResult {
     if (limit == 0) limit = 1;
     if (limit > 20) limit = 20;
 
-    try ensureWebProviders(alloc);
-    if (web_provider.getActiveSearchProvider()) |p| {
-        return try p.searchFn(p.ctx, alloc, query, limit);
+    if (!guard.isolate) {
+        try ensureWebProviders(alloc);
+        if (web_provider.getActiveSearchProvider()) |p| {
+            return try p.searchFn(p.ctx, alloc, query, limit);
+        }
     }
-    return searchViaDdg(alloc, query, limit);
+    return searchViaDdgGuarded(alloc, cwd, query, limit, guard);
 }
 
 /// Core DuckDuckGo search implementation — shared by direct path and
 /// "duckduckgo" provider.
 pub fn searchViaDdg(alloc: std.mem.Allocator, query: []const u8, limit: usize) !ToolResult {
+    return searchViaDdgGuarded(alloc, "", query, limit, .{});
+}
+
+fn searchViaDdgGuarded(alloc: std.mem.Allocator, cwd: []const u8, query: []const u8, limit: usize, guard: NetGuard) !ToolResult {
     var cmd: std.ArrayList(u8) = .empty;
     defer cmd.deinit(alloc);
-    try cmd.appendSlice(alloc, "curl --silent --show-error --location --fail --max-time 30 --get ");
+    try cmd.appendSlice(alloc, curl_search_lead);
     try appendQuoted(alloc, &cmd, duckduckgo_html_endpoint);
     try cmd.appendSlice(alloc, " --data-urlencode ");
     try appendQuoted(alloc, &cmd, query);
 
-    const fetched = runCapturing(alloc, cmd.items, MaxSearchBytes) catch |e|
+    const fetched = runCapturing(alloc, cwd, cmd.items, MaxSearchBytes, guard) catch |e|
         return failMsg(alloc, @errorName(e));
     defer alloc.free(fetched.output);
     if (!fetched.ok)
@@ -467,7 +516,22 @@ const CapturedRun = struct {
 /// Run `command` via /bin/sh, capturing stdout capped at `cap_bytes`
 /// (excess output is drained but discarded). Never throws for command
 /// failures — the exit status lands in `.ok`.
-fn runCapturing(alloc: std.mem.Allocator, command: []const u8, cap_bytes: usize) !CapturedRun {
+fn runCapturing(alloc: std.mem.Allocator, cwd: []const u8, command: []const u8, cap_bytes: usize, guard: NetGuard) !CapturedRun {
+    if (guard.isolate) {
+        if (cwd.len == 0) return error.SpawnFailed;
+        var r = try sandbox_mod.run(alloc, .{
+            .level = .native,
+            .workspace_only = true,
+            .read_deny = guard.protect_reads,
+            .max_output_bytes = cap_bytes,
+        }, cwd, command);
+        defer r.deinit(alloc);
+        return .{
+            .ok = r.success and !r.denied,
+            .output = try alloc.dupe(u8, r.output),
+            .hit_cap = r.output.len > cap_bytes,
+        };
+    }
     const cmd_z = try alloc.dupeSentinel(u8, command, 0);
     defer alloc.free(cmd_z);
     const fp = clib.popenRead(cmd_z.ptr) orelse return error.SpawnFailed;
@@ -751,41 +815,119 @@ test "webFetch refuses unsupported schemes" {
     try std.testing.expect(!r.success);
 }
 
-// End-to-end smoke over the real popen path using curl's file:// support —
-// exercises quoting, the meta-trailer split and the content-type guard with
-// zero network access.
-//
-// Note: the mkstemp path comes from clib.createPrivateTemp, whose returned
-// slice aliases an over-capacity work buffer; freeing it through the exact
-// tracking allocator trips a size mismatch (a clib.zig quirk we must not
-// edit around here), so the path lives in an untracked arena instead.
-test "webFetch round-trips a local file through curl" {
+test "curl ignores curlrc and does not follow file redirects" {
+    try std.testing.expect(std.mem.startsWith(u8, curl_fetch_lead, "curl -q "));
+    try std.testing.expect(std.mem.startsWith(u8, curl_search_lead, "curl -q "));
+    try std.testing.expect(std.mem.indexOf(u8, curl_fetch_lead, "--proto =http,https,file --proto-redir =http,https") != null);
+    try std.testing.expect(std.mem.indexOf(u8, curl_search_lead, "--proto =http,https --proto-redir =http,https") != null);
+    try std.testing.expect(std.mem.indexOf(u8, curl_search_lead, "file") == null);
+}
+
+test "probe web fetch cannot read a temp sibling" {
+    if (sandbox_native.detect() != .seatbelt) return;
     const alloc = std.testing.allocator;
-    // Isolate from provider registry leaks (global GPA now, but still clear for determinism).
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const stamp = clib.nowTimestamp();
+    var probe_buf: [80]u8 = undefined;
+    const probe = std.fmt.bufPrint(&probe_buf, "/tmp/zh_fetch_probe_{d}", .{stamp}) catch return error.TestUnexpectedResult;
+    var sib_buf: [80]u8 = undefined;
+    const sib = std.fmt.bufPrint(&sib_buf, "/tmp/zh_fetch_sib_{d}", .{stamp}) catch return error.TestUnexpectedResult;
+    try std.Io.Dir.createDirPath(.cwd(), io, probe);
+    const note = try std.fmt.allocPrint(alloc, "{s}/note.txt", .{probe});
+    defer alloc.free(note);
+    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = note, .data = "probe-note\n" });
+    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = sib, .data = "sibling-secret\n" });
+    defer {
+        std.Io.Dir.deleteFile(.cwd(), io, note) catch {};
+        std.Io.Dir.deleteFile(.cwd(), io, sib) catch {};
+        var tmp_z: [96]u8 = undefined;
+        if (std.fmt.bufPrint(&tmp_z, "{s}/.zh-tmp", .{probe})) |tmp| {
+            if (tmp.len + 1 <= tmp_z.len) {
+                tmp_z[tmp.len] = 0;
+                _ = std.c.rmdir(tmp_z[0..tmp.len :0].ptr);
+            }
+        } else |_| {}
+        var probe_z: [96]u8 = undefined;
+        if (probe.len + 1 <= probe_z.len) {
+            @memcpy(probe_z[0..probe.len], probe);
+            probe_z[probe.len] = 0;
+            _ = std.c.rmdir(probe_z[0..probe.len :0].ptr);
+        }
+    }
+
     const wp = @import("../web/provider.zig");
     wp.clearAll(alloc);
     defer wp.clearAll(alloc);
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const tmp_path = (try clib.createPrivateTemp(arena.allocator(), "zharness_webfetch_test_")) orelse return error.TestUnexpectedResult;
-    defer clib.unlinkPath(tmp_path);
+    const args = try std.fmt.allocPrint(alloc, "{{\"url\":\"file://{s}\"}}", .{note});
+    defer alloc.free(args);
+    var inside = try executeGuarded(alloc, probe, .{ .name = "web_fetch", .arguments = args }, .{ .isolate = true });
+    defer freeResult(alloc, &inside);
+    try std.testing.expect(inside.success);
+    try std.testing.expect(std.mem.indexOf(u8, inside.output, "probe-note") != null);
 
-    // Write fixture content via libc FILE (same pattern as model.zig).
-    {
-        const f = stdc.fopen(tmp_path.ptr, "wb") orelse return error.TestUnexpectedResult;
-        _ = stdc.fwrite("hello from zharness webfetch", 1, 28, f);
-        _ = stdc.fclose(f);
-    }
+    const cmd = try std.fmt.allocPrint(alloc, "cat note.txt; cat '{s}'", .{sib});
+    defer alloc.free(cmd);
+    const ran = try runCapturing(alloc, probe, cmd, 4096, .{ .isolate = true });
+    defer alloc.free(ran.output);
+    try std.testing.expect(std.mem.indexOf(u8, ran.output, "probe-note") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ran.output, "sibling-secret") == null);
+}
 
-    var url_buf: [512]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buf, "file://{s}", .{tmp_path});
-    var args_buf: [640]u8 = undefined;
-    const args = try std.fmt.bufPrint(&args_buf, "{{\"url\":\"{s}\"}}", .{url});
+// Offline round trip through curl's file:// support. The fixture stays
+// inside the workspace cwd, which is the same rule a probe uses.
+test "webFetch round-trips a local file through curl" {
+    const alloc = std.testing.allocator;
+    const wp = @import("../web/provider.zig");
+    wp.clearAll(alloc);
+    defer wp.clearAll(alloc);
 
+    const path = "/tmp/zh_webfetch_roundtrip.txt";
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = path, .data = "hello from zharness webfetch" });
+    defer std.Io.Dir.deleteFile(.cwd(), io, path) catch {};
+
+    const args = "{\"url\":\"file:///tmp/zh_webfetch_roundtrip.txt\"}";
     var r = try execute(alloc, "/tmp", .{ .name = "web_fetch", .arguments = args });
     defer freeResult(alloc, &r);
     try std.testing.expect(r.success);
     try std.testing.expectEqualStrings("hello from zharness webfetch", r.output);
+}
+
+test "webFetch file url cannot leave the workspace" {
+    const alloc = std.testing.allocator;
+    const wp = @import("../web/provider.zig");
+    wp.clearAll(alloc);
+    defer wp.clearAll(alloc);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const ws = "/tmp/zh_fetch_ws";
+    const outside = "/tmp/zh_fetch_out";
+    var ws_z: [32:0]u8 = undefined;
+    var out_z: [32:0]u8 = undefined;
+    @memcpy(ws_z[0..ws.len], ws);
+    ws_z[ws.len] = 0;
+    @memcpy(out_z[0..outside.len], outside);
+    out_z[outside.len] = 0;
+    _ = std.c.mkdir(&ws_z, 0o755);
+    _ = std.c.mkdir(&out_z, 0o755);
+    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = "/tmp/zh_fetch_ws/note.txt", .data = "inside-note\n" });
+    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = "/tmp/zh_fetch_out/secret.txt", .data = "secret-token\n" });
+    defer std.Io.Dir.deleteFile(.cwd(), io, "/tmp/zh_fetch_ws/note.txt") catch {};
+    defer std.Io.Dir.deleteFile(.cwd(), io, "/tmp/zh_fetch_out/secret.txt") catch {};
+
+    var leaked = try execute(alloc, ws, .{ .name = "web_fetch", .arguments = "{\"url\":\"file:///tmp/zh_fetch_out/secret.txt\"}" });
+    defer freeResult(alloc, &leaked);
+    try std.testing.expect(!leaked.success);
+    try std.testing.expect(std.mem.indexOf(u8, leaked.output, "secret-token") == null);
+
+    var dotted = try execute(alloc, ws, .{ .name = "web_fetch", .arguments = "{\"url\":\"file:///tmp/zh_fetch_ws/../zh_fetch_out/secret.txt\"}" });
+    defer freeResult(alloc, &dotted);
+    try std.testing.expect(!dotted.success);
+    try std.testing.expect(std.mem.indexOf(u8, dotted.output, "secret-token") == null);
+
+    var inside = try execute(alloc, ws, .{ .name = "web_fetch", .arguments = "{\"url\":\"file:///tmp/zh_fetch_ws/note.txt\"}" });
+    defer freeResult(alloc, &inside);
+    try std.testing.expect(inside.success);
+    try std.testing.expect(std.mem.indexOf(u8, inside.output, "inside-note") != null);
 }
 
 test "web provider seam registers two native providers" {

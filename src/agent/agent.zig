@@ -78,6 +78,8 @@ pub const AgentConfig = struct {
     stream: bool = true,
     /// Shell-tool sandbox level routed into builtin.execute (dev.md §XII).
     sandbox_mode: config_mod.Config.SandboxMode = .process,
+    /// User project a probe shell must not read. Empty for a normal run.
+    protect_reads: []const u8 = "",
     /// Context-compaction character budget (0 disables; see compaction.zig).
     compact_threshold: usize = 480_000,
     /// Verbatim transcript tail retained by compaction.
@@ -147,6 +149,8 @@ pub const AgentLoop = struct {
     /// Optional image parts attached to the next user prompt. Borrowed for
     /// the duration of run(); the caller owns the backing slices.
     first_user_images: []const model_mod.ImagePart = &.{},
+    /// Tool names, failures, and whether `run` stopped on the turn cap.
+    trace: ToolTrace = .{},
 
     pub const EventKind = enum {
         turn_start,
@@ -156,6 +160,25 @@ pub const AgentLoop = struct {
         text,
         done,
         err,
+    };
+
+    /// Tool calls observed during `run`. Names are comma-separated. The
+    /// buffer lives until `deinit`.
+    pub const ToolTrace = struct {
+        names: std.ArrayList(u8) = .empty,
+        errors: usize = 0,
+        truncated: bool = false,
+
+        pub fn note(self: *ToolTrace, alloc: std.mem.Allocator, name: []const u8, ok: bool) void {
+            if (name.len == 0) return;
+            if (self.names.items.len > 0) self.names.append(alloc, ',') catch return;
+            self.names.appendSlice(alloc, name) catch return;
+            if (!ok) self.errors += 1;
+        }
+
+        pub fn deinit(self: *ToolTrace, alloc: std.mem.Allocator) void {
+            self.names.deinit(alloc);
+        }
     };
 
     pub fn init(
@@ -198,6 +221,7 @@ pub const AgentLoop = struct {
             self.alloc.free(a.name);
         }
         self.attached.deinit(self.alloc);
+        self.trace.deinit(self.alloc);
     }
 
     /// Load a workspace image and queue it for the next model request.
@@ -331,7 +355,7 @@ pub const AgentLoop = struct {
         if (self.ext) |e| {
             if (try e.executeTool(e.ctx, self.alloc, self.client.io, call)) |r| return r;
         }
-        return tool_builtin.execute(self.alloc, self.client.io, self.cwd, call, self.agent.config.sandbox_mode);
+        return tool_builtin.execute(self.alloc, self.client.io, self.cwd, call, self.agent.config.sandbox_mode, self.agent.config.protect_reads);
     }
 
     /// Failed tool result for a permission denial (ownership matches
@@ -481,6 +505,7 @@ pub const AgentLoop = struct {
                     .err_msg = try self.alloc.dupe(u8, @errorName(e)),
                 };
                 self.emit(.tool_result, result.output);
+                self.trace.note(self.alloc, tc.name, result.success);
                 defer tool_builtin.freeResult(self.alloc, &result);
 
                 // Feed the result back as a tool message.
@@ -501,11 +526,24 @@ pub const AgentLoop = struct {
             self.agent.state = .observing;
         }
 
+        self.trace.truncated = true;
         self.agent.state = .completed;
         self.emit(.done, final_answer);
         return final_answer;
     }
 };
+
+test "tool trace keeps call order and counts failures" {
+    const alloc = std.testing.allocator;
+    var trace: AgentLoop.ToolTrace = .{};
+    defer trace.deinit(alloc);
+    trace.note(alloc, "file_read", true);
+    trace.note(alloc, "file_edit", false);
+    trace.note(alloc, "", true);
+    try std.testing.expectEqualStrings("file_read,file_edit", trace.names.items);
+    try std.testing.expectEqual(@as(usize, 1), trace.errors);
+    try std.testing.expect(!trace.truncated);
+}
 
 /// Map a chat failure into a user-facing message. When the client captured a
 /// provider detail (e.g. the envelope's error.message), lead with that instead

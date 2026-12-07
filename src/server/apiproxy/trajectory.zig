@@ -261,7 +261,10 @@ pub fn valueForSession(
     alloc: std.mem.Allocator,
     session_id: []const u8,
 ) GetError![]u8 {
-    const path = sessions.transcriptPath(alloc, deps_cwd, session_id) catch return error.OutOfMemory;
+    const path = sessions.transcriptPath(alloc, deps_cwd, session_id) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.SessionNotFound,
+    };
     defer alloc.free(path);
     const msgs = sessions.loadTranscript(io, alloc, path) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,

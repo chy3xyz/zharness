@@ -192,7 +192,7 @@ test "builtin shell echo" {
     var ctx = try cordis.Context.init(alloc);
     defer ctx.deinit();
     const io = ctx.io();
-    var res = try tool_builtin.execute(alloc, io, "/tmp", .{ .name = "shell", .arguments = "{\"command\":\"echo hi\"}" }, .none);
+    var res = try tool_builtin.execute(alloc, io, "/tmp", .{ .name = "shell", .arguments = "{\"command\":\"echo hi\"}" }, .none, "");
     defer tool_builtin.freeResult(alloc, &res);
     try std.testing.expect(res.success);
     try std.testing.expect(std.mem.indexOf(u8, res.output, "hi") != null);
@@ -205,20 +205,20 @@ test "builtin file read write edit roundtrip" {
     const io = ctx.io();
     const path = "/tmp/zharness_test_file.txt";
 
-    var w = try tool_builtin.execute(alloc, io, "/tmp", .{ .name = "file_write", .arguments = "{\"path\":\"/tmp/zharness_test_file.txt\",\"content\":\"hello\\n\"}" }, .none);
+    var w = try tool_builtin.execute(alloc, io, "/tmp", .{ .name = "file_write", .arguments = "{\"path\":\"/tmp/zharness_test_file.txt\",\"content\":\"hello\\n\"}" }, .none, "");
     defer tool_builtin.freeResult(alloc, &w);
     try std.testing.expect(w.success);
 
-    var r = try tool_builtin.execute(alloc, io, "/tmp", .{ .name = "file_read", .arguments = "{\"path\":\"/tmp/zharness_test_file.txt\"}" }, .none);
+    var r = try tool_builtin.execute(alloc, io, "/tmp", .{ .name = "file_read", .arguments = "{\"path\":\"/tmp/zharness_test_file.txt\"}" }, .none, "");
     defer tool_builtin.freeResult(alloc, &r);
     try std.testing.expect(r.success);
     try std.testing.expectEqualSlices(u8, "hello\n", r.output);
 
-    var e = try tool_builtin.execute(alloc, io, "/tmp", .{ .name = "file_edit", .arguments = "{\"path\":\"/tmp/zharness_test_file.txt\",\"old_string\":\"hello\",\"new_string\":\"world\"}" }, .none);
+    var e = try tool_builtin.execute(alloc, io, "/tmp", .{ .name = "file_edit", .arguments = "{\"path\":\"/tmp/zharness_test_file.txt\",\"old_string\":\"hello\",\"new_string\":\"world\"}" }, .none, "");
     defer tool_builtin.freeResult(alloc, &e);
     try std.testing.expect(e.success);
 
-    var r2 = try tool_builtin.execute(alloc, io, "/tmp", .{ .name = "file_read", .arguments = "{\"path\":\"/tmp/zharness_test_file.txt\"}" }, .none);
+    var r2 = try tool_builtin.execute(alloc, io, "/tmp", .{ .name = "file_read", .arguments = "{\"path\":\"/tmp/zharness_test_file.txt\"}" }, .none, "");
     defer tool_builtin.freeResult(alloc, &r2);
     try std.testing.expect(r2.success);
     try std.testing.expectEqualSlices(u8, "world\n", r2.output);
@@ -590,7 +590,7 @@ test "builtin execute routes shell through sandbox in process mode" {
     const io = ctx.io();
 
     // Benign command runs fine under .process.
-    var ok = try tool_builtin.execute(alloc, io, "/tmp", .{ .name = "shell", .arguments = "{\"command\":\"echo routed\"}" }, .process);
+    var ok = try tool_builtin.execute(alloc, io, "/tmp", .{ .name = "shell", .arguments = "{\"command\":\"echo routed\"}" }, .process, "");
     defer tool_builtin.freeResult(alloc, &ok);
     try std.testing.expect(ok.success);
     try std.testing.expect(std.mem.indexOf(u8, ok.output, "routed") != null);
@@ -602,6 +602,7 @@ test "builtin execute routes shell through sandbox in process mode" {
         "/tmp",
         .{ .name = "shell", .arguments = "{\"command\":\"echo nope && rm -rf /\"}" },
         .process,
+        "",
     );
     defer tool_builtin.freeResult(alloc, &denied);
     try std.testing.expect(!denied.success);
@@ -610,7 +611,7 @@ test "builtin execute routes shell through sandbox in process mode" {
 
     // Unknown tools still report as unknown in both modes.
     for ([_]config.Config.SandboxMode{ .none, .process }) |mode| {
-        var unk = try tool_builtin.execute(alloc, io, "/tmp", .{ .name = "nope", .arguments = "{}" }, mode);
+        var unk = try tool_builtin.execute(alloc, io, "/tmp", .{ .name = "nope", .arguments = "{}" }, mode, "");
         defer tool_builtin.freeResult(alloc, &unk);
         try std.testing.expect(!unk.success);
         try std.testing.expectEqualStrings("unknown tool", unk.err_msg.?);
@@ -1114,12 +1115,19 @@ test "registerExtensionTools respects availability flags" {
     try std.testing.expect(!minimal.contains("memory_get"));
     try std.testing.expect(minimal.contains("plan_add"));
     try std.testing.expect(minimal.contains("todo_write"));
-    // Dynamic-Cordis tools register unconditionally (ask_user precedent):
-    // availability is decided at execute time by the setCordisCtx slot.
+    // Real runs still register Cordis. Probes pass cordis=false so host
+    // code cannot be defined or executed inside the isolate.
     for ([_][]const u8{ "cordis_define", "cordis_run", "cordis_stop", "cordis_undefine", "cordis_inspect" }) |n| {
         try std.testing.expect(minimal.contains(n));
         try std.testing.expect(full.contains(n));
     }
+
+    var probe = try tool_reg.ToolRegistry.init(alloc);
+    defer probe.deinit();
+    try main_mod.registerExtensionTools(&probe, .{ .skills = false, .memory = false, .cordis = false });
+    try std.testing.expect(probe.contains("plan_add"));
+    try std.testing.expect(!probe.contains("cordis_define"));
+    try std.testing.expect(!probe.contains("cordis_run"));
 }
 
 test "cordis tools route through loop extensions to preset_tools" {
@@ -1155,6 +1163,38 @@ test "cordis tools route through loop extensions to preset_tools" {
     defer tool_builtin.freeResult(alloc, &r);
     try std.testing.expect(!r.success);
     try std.testing.expect(std.mem.indexOf(u8, r.err_msg.?, "not wired") != null);
+}
+
+test "isolated probe refuses cordis even when the name is called" {
+    const alloc = std.testing.allocator;
+    var ctx = try cordis.Context.init(alloc);
+    defer ctx.deinit();
+    const io = ctx.io();
+
+    var pb = plan_mod.PlanBoard.init(alloc);
+    defer pb.deinit();
+    var gb = goal_mod.GoalBoard.init(alloc);
+    defer gb.deinit();
+    var tb = todo_mod.TodoBoard.init(alloc);
+    defer tb.deinit();
+
+    var lext = main_mod.LoopExtensions{
+        .alloc = alloc,
+        .io = io,
+        .plan_board = &pb,
+        .goal_board = &gb,
+        .todo_board = &tb,
+        .cwd = "/tmp",
+        .isolate = true,
+    };
+    const ext = lext.extensions();
+    var r = (try ext.executeTool(ext.ctx, alloc, io, .{
+        .name = "cordis_run",
+        .arguments = "{}",
+    })).?;
+    defer tool_builtin.freeResult(alloc, &r);
+    try std.testing.expect(!r.success);
+    try std.testing.expect(std.mem.indexOf(u8, r.err_msg.?, "isolated probe") != null);
 }
 
 test "durable goal revisions survive session restart" {

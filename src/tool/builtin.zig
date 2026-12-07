@@ -49,6 +49,80 @@ fn isInsideWorkspace(resolved: []const u8, cwd: []const u8) bool {
     return false;
 }
 
+extern "c" fn realpath(pathname: [*:0]const u8, resolved_path: [*]u8) ?[*:0]u8;
+
+fn dupeCanonical(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    var zbuf: [std.fs.max_path_bytes]u8 = undefined;
+    if (path.len + 1 > zbuf.len) return error.NameTooLong;
+    @memcpy(zbuf[0..path.len], path);
+    zbuf[path.len] = 0;
+    var out: [std.fs.max_path_bytes]u8 = undefined;
+    const p = realpath(zbuf[0..path.len :0].ptr, &out) orelse return error.NotFound;
+    return alloc.dupe(u8, std.mem.span(p));
+}
+
+/// Follow symlinks. Missing leaves stay under the nearest existing ancestor
+/// so a new file is judged by the directory it will actually land in.
+fn anchorPath(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(alloc);
+    var current = path;
+    const root = while (true) {
+        if (dupeCanonical(alloc, current)) |real| {
+            break real;
+        } else |err| switch (err) {
+            error.OutOfMemory, error.NameTooLong => return err,
+            else => {},
+        }
+        const base = std.fs.path.basename(current);
+        const parent = std.fs.path.dirname(current) orelse return error.NotFound;
+        if (base.len == 0 or std.mem.eql(u8, parent, current)) return error.NotFound;
+        try names.append(alloc, base);
+        current = parent;
+    };
+    var out = root;
+    errdefer alloc.free(out);
+    var i: usize = names.items.len;
+    while (i > 0) {
+        i -= 1;
+        const next = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ out, names.items[i] });
+        alloc.free(out);
+        out = next;
+    }
+    return out;
+}
+
+fn staysInWorkspace(alloc: std.mem.Allocator, cwd: []const u8, resolved: []const u8) !bool {
+    const cwd_real = try dupeCanonical(alloc, cwd);
+    defer alloc.free(cwd_real);
+    const target = try anchorPath(alloc, resolved);
+    defer alloc.free(target);
+    return isInsideWorkspace(target, cwd_real);
+}
+
+/// Resolve `path` against `cwd` and keep it only when the canonical path
+/// stays inside the workspace. Null means it leaves the workspace. Caller
+/// frees the returned slice.
+pub fn confinePath(alloc: std.mem.Allocator, cwd: []const u8, path: []const u8) !?[]const u8 {
+    const resolved = try resolvePath(alloc, cwd, path);
+    if (!isInsideWorkspace(resolved, cwd)) {
+        alloc.free(resolved);
+        return null;
+    }
+    const ok = staysInWorkspace(alloc, cwd, resolved) catch |e| {
+        alloc.free(resolved);
+        switch (e) {
+            error.OutOfMemory, error.NameTooLong => return e,
+            else => return null,
+        }
+    };
+    if (!ok) {
+        alloc.free(resolved);
+        return null;
+    }
+    return resolved;
+}
+
 /// Append `s` single-quoted for /bin/sh consumption ('\'' escaping). Used for
 /// the `cd <cwd>` prefix and argv words so spaces and quotes in paths or
 /// commit messages cannot break (or inject into) the command line.
@@ -210,25 +284,26 @@ fn failResult(alloc: std.mem.Allocator, msg: []const u8) ToolResult {
 
 /// Dispatch a tool call to the correct executor. `alloc` must outlive the
 /// returned `ToolResult.output`/`err_msg` (caller frees via freeResult).
-/// `sandbox_mode` applies to the shell tool only (dev.md §XII): `.process`
-/// routes through sandbox.run(); every other mode executes directly.
+/// `sandbox_mode` applies to the shell tool (dev.md §XII). `.probe` also
+/// confines git, glob, and grep subprocesses to the workspace directory.
 pub fn execute(
     alloc: std.mem.Allocator,
     io: std.Io,
     cwd: []const u8,
     call: ToolCall,
     sandbox_mode: config.Config.SandboxMode,
+    protect_reads: []const u8,
 ) !ToolResult {
     if (std.mem.eql(u8, call.name, "file_read")) return fileRead(alloc, io, cwd, call);
     if (std.mem.eql(u8, call.name, "file_write")) return fileWrite(alloc, io, cwd, call);
     if (std.mem.eql(u8, call.name, "file_edit")) return fileEdit(alloc, io, cwd, call);
-    if (std.mem.eql(u8, call.name, "glob")) return glob(alloc, cwd, call);
-    if (std.mem.eql(u8, call.name, "grep")) return grepTool(alloc, io, cwd, call);
-    if (std.mem.eql(u8, call.name, "shell")) return shell(alloc, cwd, call, sandbox_mode);
-    if (std.mem.eql(u8, call.name, "git_status")) return gitRun(alloc, cwd, &.{ "status", "--porcelain" });
-    if (std.mem.eql(u8, call.name, "git_diff")) return gitDiff(alloc, cwd, call);
-    if (std.mem.eql(u8, call.name, "git_log")) return gitLog(alloc, cwd, call);
-    if (std.mem.eql(u8, call.name, "git_commit")) return gitCommit(alloc, cwd, call);
+    if (std.mem.eql(u8, call.name, "glob")) return glob(alloc, cwd, call, sandbox_mode, protect_reads);
+    if (std.mem.eql(u8, call.name, "grep")) return grepTool(alloc, io, cwd, call, sandbox_mode, protect_reads);
+    if (std.mem.eql(u8, call.name, "shell")) return shell(alloc, cwd, call, sandbox_mode, protect_reads);
+    if (std.mem.eql(u8, call.name, "git_status")) return gitRun(alloc, cwd, &.{ "status", "--porcelain" }, sandbox_mode, protect_reads);
+    if (std.mem.eql(u8, call.name, "git_diff")) return gitDiff(alloc, cwd, call, sandbox_mode, protect_reads);
+    if (std.mem.eql(u8, call.name, "git_log")) return gitLog(alloc, cwd, call, sandbox_mode, protect_reads);
+    if (std.mem.eql(u8, call.name, "git_commit")) return gitCommit(alloc, cwd, call, sandbox_mode, protect_reads);
     return failResult(alloc, "unknown tool");
 }
 
@@ -242,11 +317,8 @@ fn fileRead(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, call: ToolCal
     var map = try parseArgs(alloc, call.arguments);
     defer freeArgs(alloc, &map);
     const path = map.get("path") orelse return failResult(alloc, "missing path");
-    const resolved = try resolvePath(alloc, cwd, path);
+    const resolved = (try confinePath(alloc, cwd, path)) orelse return failResult(alloc, "path is outside the workspace");
     defer alloc.free(resolved);
-    if (!isInsideWorkspace(resolved, cwd)) {
-        return failResult(alloc, "path is outside the workspace");
-    }
     const content = readFileC(alloc, io, resolved) catch |e| {
         return ToolResult{ .success = false, .output = "", .err_msg = try alloc.dupe(u8, @errorName(e)) };
     };
@@ -266,11 +338,8 @@ fn fileWrite(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, call: ToolCa
     defer freeArgs(alloc, &map);
     const path = map.get("path") orelse return failResult(alloc, "missing path");
     const content = map.get("content") orelse return failResult(alloc, "missing content");
-    const resolved = try resolvePath(alloc, cwd, path);
+    const resolved = (try confinePath(alloc, cwd, path)) orelse return failResult(alloc, "path is outside the workspace");
     defer alloc.free(resolved);
-    if (!isInsideWorkspace(resolved, cwd)) {
-        return failResult(alloc, "path is outside the workspace");
-    }
     if (std.fs.path.dirname(resolved)) |dir| {
         ensureDir(alloc, dir);
     }
@@ -310,11 +379,8 @@ fn fileEdit(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, call: ToolCal
     const path = map.get("path") orelse return failResult(alloc, "missing path");
     const old_s = map.get("old_string") orelse return failResult(alloc, "missing old_string");
     const new_s = map.get("new_string") orelse return failResult(alloc, "missing new_string");
-    const resolved = try resolvePath(alloc, cwd, path);
+    const resolved = (try confinePath(alloc, cwd, path)) orelse return failResult(alloc, "path is outside the workspace");
     defer alloc.free(resolved);
-    if (!isInsideWorkspace(resolved, cwd)) {
-        return failResult(alloc, "path is outside the workspace");
-    }
     const original = readFileC(alloc, io, resolved) catch |e| {
         return ToolResult{ .success = false, .output = "", .err_msg = try alloc.dupe(u8, @errorName(e)) };
     };
@@ -339,17 +405,18 @@ fn fileEdit(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, call: ToolCal
     return ToolResult{ .success = true, .output = msg };
 }
 
-fn glob(alloc: std.mem.Allocator, cwd: []const u8, call: ToolCall) !ToolResult {
+fn glob(alloc: std.mem.Allocator, cwd: []const u8, call: ToolCall, sandbox_mode: config.Config.SandboxMode, protect_reads: []const u8) !ToolResult {
     var map = try parseArgs(alloc, call.arguments);
     defer freeArgs(alloc, &map);
     const pattern = map.get("pattern") orelse return failResult(alloc, "missing pattern");
     const base = if (map.get("path")) |p| p else cwd;
-    const resolved_base = try resolvePath(alloc, cwd, base);
+    const resolved_base = (try confinePath(alloc, cwd, base)) orelse return failResult(alloc, "path is outside the workspace");
     defer alloc.free(resolved_base);
 
-    // Enumerate files via `find` (libc popen), then filter in Zig using the
-    // existing matchGlob so the glob semantics stay inside this module.
-    const find = try runArgv(alloc, resolved_base, &.{ "find", ".", "-type", "f" });
+    // `find -print0` keeps a newline inside a file name from becoming a second
+    // path. Each result is confined again: a name that still resolves outside
+    // the workspace is dropped before glob or grep reads it.
+    const find = try runArgv(alloc, resolved_base, &.{ "find", ".", "-type", "f", "-print0" }, sandbox_mode, protect_reads);
     defer freeResult(alloc, &find);
     if (!find.success) {
         return ToolResult{ .success = false, .output = "", .err_msg = try alloc.dupe(u8, "find failed") };
@@ -357,15 +424,14 @@ fn glob(alloc: std.mem.Allocator, cwd: []const u8, call: ToolCall) !ToolResult {
 
     var out = try std.ArrayList(u8).initCapacity(alloc, 0);
     errdefer out.deinit(alloc);
-    var line_iter = std.mem.splitScalar(u8, find.output, '\n');
-    while (line_iter.next()) |rel| {
-        if (rel.len == 0) continue;
-        const abs = std.fs.path.join(alloc, &.{ resolved_base, rel }) catch continue;
+    var index: usize = 0;
+    while (nextFindPath(find.output, &index)) |rel| {
+        const abs = (confinedFindPath(alloc, cwd, resolved_base, rel) catch continue) orelse continue;
+        defer alloc.free(abs);
         if (matchGlob(abs, pattern)) {
             try out.appendSlice(alloc, abs);
             try out.append(alloc, '\n');
         }
-        alloc.free(abs);
     }
     return ToolResult{ .success = true, .output = try out.toOwnedSlice(alloc) };
 }
@@ -446,19 +512,16 @@ fn matchGlob(path: []const u8, pattern: []const u8) bool {
     return pi == pattern.len;
 }
 
-fn grepTool(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, call: ToolCall) !ToolResult {
+fn grepTool(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, call: ToolCall, sandbox_mode: config.Config.SandboxMode, protect_reads: []const u8) !ToolResult {
     var map = try parseArgs(alloc, call.arguments);
     defer freeArgs(alloc, &map);
     const pattern = map.get("pattern") orelse return failResult(alloc, "missing pattern");
     const base = if (map.get("path")) |p| p else cwd;
     const ic = if (map.get("ignore_case")) |v| std.mem.eql(u8, v, "true") else false;
-    const resolved_base = try resolvePath(alloc, cwd, base);
+    const resolved_base = (try confinePath(alloc, cwd, base)) orelse return failResult(alloc, "path is outside the workspace");
     defer alloc.free(resolved_base);
 
-    // Enumerate files via `find` (libc popen), then read each file in Zig via
-    // readFileC and apply a simple substring match per line (no regex lib in
-    // Zig 0.17 std).
-    const find = try runArgv(alloc, resolved_base, &.{ "find", ".", "-type", "f" });
+    const find = try runArgv(alloc, resolved_base, &.{ "find", ".", "-type", "f", "-print0" }, sandbox_mode, protect_reads);
     defer freeResult(alloc, &find);
     if (!find.success) {
         return ToolResult{ .success = false, .output = "", .err_msg = try alloc.dupe(u8, "find failed") };
@@ -466,10 +529,9 @@ fn grepTool(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, call: ToolCal
 
     var out = try std.ArrayList(u8).initCapacity(alloc, 0);
     errdefer out.deinit(alloc);
-    var line_iter = std.mem.splitScalar(u8, find.output, '\n');
-    while (line_iter.next()) |rel| {
-        if (rel.len == 0) continue;
-        const abs = std.fs.path.join(alloc, &.{ resolved_base, rel }) catch continue;
+    var index: usize = 0;
+    while (nextFindPath(find.output, &index)) |rel| {
+        const abs = (confinedFindPath(alloc, cwd, resolved_base, rel) catch continue) orelse continue;
         const text = readFileC(alloc, io, abs) catch {
             alloc.free(abs);
             continue;
@@ -488,6 +550,32 @@ fn grepTool(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, call: ToolCal
         alloc.free(abs);
     }
     return ToolResult{ .success = true, .output = try out.toOwnedSlice(alloc) };
+}
+
+/// Join one `find -print0` record onto `base` and keep it only when the
+/// resolved path stays inside `cwd`. Null means the record leaves the workspace.
+fn confinedFindPath(alloc: std.mem.Allocator, cwd: []const u8, base: []const u8, rel: []const u8) !?[]const u8 {
+    const joined = try std.fs.path.join(alloc, &.{ base, rel });
+    errdefer alloc.free(joined);
+    const abs = try confinePath(alloc, cwd, joined) orelse {
+        alloc.free(joined);
+        return null;
+    };
+    alloc.free(joined);
+    return abs;
+}
+
+/// Next NUL-delimited path from `find -print0`. Empty records are skipped.
+fn nextFindPath(output: []const u8, index: *usize) ?[]const u8 {
+    while (index.* < output.len) {
+        const start = index.*;
+        while (index.* < output.len and output[index.*] != 0) index.* += 1;
+        const rel = output[start..index.*];
+        if (index.* < output.len) index.* += 1;
+        if (rel.len == 0) continue;
+        return rel;
+    }
+    return null;
 }
 
 /// Substring match of `needle` in `hay` per line. Case-insensitive when `ic`.
@@ -515,18 +603,22 @@ fn matchLine(hay: []const u8, needle: []const u8, ic: bool) bool {
 /// watchdog); `.native` additionally wraps the command in OS confinement via
 /// sandbox/native.zig when available. A denied command never runs and surfaces
 /// its policy reason as a failed result.
-fn shell(alloc: std.mem.Allocator, cwd: []const u8, call: ToolCall, sandbox_mode: config.Config.SandboxMode) !ToolResult {
+fn shell(alloc: std.mem.Allocator, cwd: []const u8, call: ToolCall, sandbox_mode: config.Config.SandboxMode, protect_reads: []const u8) !ToolResult {
     var map = try parseArgs(alloc, call.arguments);
     defer freeArgs(alloc, &map);
     const cmd = map.get("command") orelse return failResult(alloc, "missing command");
 
     const sandbox_level: sandbox_mod.Level = switch (sandbox_mode) {
-        .native => .native,
+        .native, .probe => .native,
         .process => .process,
         .none => .off,
     };
     if (sandbox_level != .off) {
-        var r = sandbox_mod.run(alloc, .{ .level = sandbox_level }, cwd, cmd) catch |e| {
+        var r = sandbox_mod.run(alloc, .{
+            .level = sandbox_level,
+            .workspace_only = sandbox_mode == .probe,
+            .read_deny = if (sandbox_mode == .probe) protect_reads else "",
+        }, cwd, cmd) catch |e| {
             return ToolResult{
                 .success = false,
                 .output = "",
@@ -578,15 +670,15 @@ fn shell(alloc: std.mem.Allocator, cwd: []const u8, call: ToolCall, sandbox_mode
     return ToolResult{ .success = success, .output = try out.toOwnedSlice(alloc), .err_msg = if (success) null else try std.fmt.allocPrint(alloc, "exit code {d}", .{exit_code}) };
 }
 
-fn gitRun(alloc: std.mem.Allocator, repo: []const u8, args: []const []const u8) !ToolResult {
+fn gitRun(alloc: std.mem.Allocator, repo: []const u8, args: []const []const u8, sandbox_mode: config.Config.SandboxMode, protect_reads: []const u8) !ToolResult {
     var argv = try std.ArrayList([]const u8).initCapacity(alloc, 0);
     defer argv.deinit(alloc);
     try argv.append(alloc, "git");
     for (args) |a| try argv.append(alloc, a);
-    return runArgv(alloc, repo, argv.items);
+    return runArgv(alloc, repo, argv.items, sandbox_mode, protect_reads);
 }
 
-fn gitDiff(alloc: std.mem.Allocator, cwd: []const u8, call: ToolCall) !ToolResult {
+fn gitDiff(alloc: std.mem.Allocator, cwd: []const u8, call: ToolCall, sandbox_mode: config.Config.SandboxMode, protect_reads: []const u8) !ToolResult {
     var map = try parseArgs(alloc, call.arguments);
     defer freeArgs(alloc, &map);
     const staged = if (map.get("staged")) |v| std.mem.eql(u8, v, "true") else false;
@@ -596,38 +688,65 @@ fn gitDiff(alloc: std.mem.Allocator, cwd: []const u8, call: ToolCall) !ToolResul
     } else {
         args = .{ "diff", "." };
     }
-    return gitRun(alloc, cwd, &args);
+    return gitRun(alloc, cwd, &args, sandbox_mode, protect_reads);
 }
 
-fn gitLog(alloc: std.mem.Allocator, cwd: []const u8, call: ToolCall) !ToolResult {
+fn gitLog(alloc: std.mem.Allocator, cwd: []const u8, call: ToolCall, sandbox_mode: config.Config.SandboxMode, protect_reads: []const u8) !ToolResult {
     var map = try parseArgs(alloc, call.arguments);
     defer freeArgs(alloc, &map);
     const limit = if (map.get("limit")) |v| std.fmt.parseInt(usize, std.mem.trim(u8, v, " "), 10) catch 10 else 10;
     const limit_s = try std.fmt.allocPrint(alloc, "{d}", .{limit});
     defer alloc.free(limit_s);
     const args = [_][]const u8{ "log", "--oneline", "-n", limit_s };
-    return gitRun(alloc, cwd, &args);
+    return gitRun(alloc, cwd, &args, sandbox_mode, protect_reads);
 }
 
-fn gitCommit(alloc: std.mem.Allocator, cwd: []const u8, call: ToolCall) !ToolResult {
+fn gitCommit(alloc: std.mem.Allocator, cwd: []const u8, call: ToolCall, sandbox_mode: config.Config.SandboxMode, protect_reads: []const u8) !ToolResult {
     var map = try parseArgs(alloc, call.arguments);
     defer freeArgs(alloc, &map);
     const message = map.get("message") orelse return failResult(alloc, "missing message");
     var out = try std.ArrayList(u8).initCapacity(alloc, 0);
     errdefer out.deinit(alloc);
-    const add = try gitRun(alloc, cwd, &.{ "add", "-A" });
+    const add = try gitRun(alloc, cwd, &.{ "add", "-A" }, sandbox_mode, protect_reads);
     defer freeResult(alloc, &add);
-    if (!add.success) return add;
+    if (!add.success) {
+        const out_copy = try alloc.dupe(u8, add.output);
+        errdefer alloc.free(out_copy);
+        const err_copy: ?[]u8 = if (add.err_msg) |m| try alloc.dupe(u8, m) else null;
+        return .{ .success = false, .output = out_copy, .err_msg = err_copy };
+    }
     try out.appendSlice(alloc, add.output);
     const msg_arg = try std.fmt.allocPrint(alloc, "{s}", .{message});
     defer alloc.free(msg_arg);
-    const commit = try gitRun(alloc, cwd, &.{ "commit", "-m", msg_arg });
+    const commit = try gitRun(alloc, cwd, &.{ "commit", "-m", msg_arg }, sandbox_mode, protect_reads);
     defer freeResult(alloc, &commit);
     try out.appendSlice(alloc, commit.output);
-    return ToolResult{ .success = commit.success, .output = try out.toOwnedSlice(alloc), .err_msg = commit.err_msg };
+    const err_copy: ?[]u8 = if (commit.err_msg) |m| try alloc.dupe(u8, m) else null;
+    errdefer if (err_copy) |m| alloc.free(m);
+    return ToolResult{ .success = commit.success, .output = try out.toOwnedSlice(alloc), .err_msg = err_copy };
 }
 
-fn runArgv(alloc: std.mem.Allocator, cwd: []const u8, argv: []const []const u8) !ToolResult {
+fn runArgv(alloc: std.mem.Allocator, cwd: []const u8, argv: []const []const u8, sandbox_mode: config.Config.SandboxMode, protect_reads: []const u8) !ToolResult {
+    if (sandbox_mode == .probe) {
+        var cmd = try std.ArrayList(u8).initCapacity(alloc, 0);
+        defer cmd.deinit(alloc);
+        for (argv, 0..) |arg, i| {
+            if (i > 0) try cmd.append(alloc, ' ');
+            try appendQuoted(alloc, &cmd, arg);
+        }
+        var r = sandbox_mod.run(alloc, .{ .level = .native, .workspace_only = true, .read_deny = protect_reads }, cwd, cmd.items) catch |e| {
+            return ToolResult{
+                .success = false,
+                .output = try alloc.dupe(u8, ""),
+                .err_msg = try alloc.dupe(u8, @errorName(e)),
+            };
+        };
+        defer r.deinit(alloc);
+        const out_copy = try alloc.dupe(u8, r.output);
+        errdefer alloc.free(out_copy);
+        const err_copy: ?[]u8 = if (r.err_msg) |m| try alloc.dupe(u8, m) else null;
+        return .{ .success = r.success, .output = out_copy, .err_msg = err_copy };
+    }
     var cmd = try std.ArrayList(u8).initCapacity(alloc, 0);
     defer cmd.deinit(alloc);
     try cmd.appendSlice(alloc, "cd ");
@@ -659,6 +778,43 @@ fn runArgv(alloc: std.mem.Allocator, cwd: []const u8, argv: []const []const u8) 
     return ToolResult{ .success = success, .output = try out.toOwnedSlice(alloc), .err_msg = if (success) null else try std.fmt.allocPrint(alloc, "exit code {d}", .{exit_code}) };
 }
 
+test "file_write does not follow a symlink out of the workspace" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const ws = "/tmp/zh_probe_ws";
+    const outside = "/tmp/zh_probe_out/secret.txt";
+    ensureDir(alloc, ws);
+    ensureDir(alloc, "/tmp/zh_probe_out");
+    try writeFileC(alloc, io, outside, "keep");
+    _ = c.unlink("/tmp/zh_probe_ws/leak.txt");
+    if (c.symlink("/tmp/zh_probe_out/secret.txt", "/tmp/zh_probe_ws/leak.txt") != 0) return error.TestUnexpectedResult;
+
+    var via_link = try fileWrite(alloc, io, ws, .{
+        .name = "file_write",
+        .arguments = "{\"path\":\"leak.txt\",\"content\":\"pwned\"}",
+    });
+    defer freeResult(alloc, &via_link);
+    try std.testing.expect(!via_link.success);
+
+    var via_abs = try fileWrite(alloc, io, ws, .{
+        .name = "file_write",
+        .arguments = "{\"path\":\"/tmp/zh_probe_out/secret.txt\",\"content\":\"pwned\"}",
+    });
+    defer freeResult(alloc, &via_abs);
+    try std.testing.expect(!via_abs.success);
+
+    const body = try readFileC(alloc, io, outside);
+    defer alloc.free(body);
+    try std.testing.expectEqualStrings("keep", body);
+
+    var inside = try fileWrite(alloc, io, ws, .{
+        .name = "file_write",
+        .arguments = "{\"path\":\"note.txt\",\"content\":\"inside\"}",
+    });
+    defer freeResult(alloc, &inside);
+    try std.testing.expect(inside.success);
+}
+
 test "parseArgs flat object" {
     const alloc = std.testing.allocator;
     var map = try parseArgs(alloc, "{\"command\":\"ls -la\",\"path\":\"/tmp\"}");
@@ -669,7 +825,7 @@ test "parseArgs flat object" {
 
 test "shell echo" {
     const alloc = std.testing.allocator;
-    var res = try shell(alloc, "/tmp", .{ .name = "shell", .arguments = "{\"command\":\"echo hello\"}" }, .none);
+    var res = try shell(alloc, "/tmp", .{ .name = "shell", .arguments = "{\"command\":\"echo hello\"}" }, .none, "");
     defer freeResult(alloc, &res);
     try std.testing.expect(res.success);
     try std.testing.expect(std.mem.indexOf(u8, res.output, "hello") != null);
@@ -689,7 +845,7 @@ test "shell runs in workspace whose path contains spaces" {
             _ = std.c.rmdir(&dz);
         }
     }
-    var res = try shell(alloc, dir, .{ .name = "shell", .arguments = "{\"command\":\"pwd\"}" }, .none);
+    var res = try shell(alloc, dir, .{ .name = "shell", .arguments = "{\"command\":\"pwd\"}" }, .none, "");
     defer freeResult(alloc, &res);
     try std.testing.expect(res.success);
     try std.testing.expect(std.mem.indexOf(u8, res.output, dir) != null);
@@ -700,7 +856,7 @@ test "shell runs in workspace whose path contains spaces" {
 // legacy direct path.
 test "shell sandbox process mode denies destructive command" {
     const alloc = std.testing.allocator;
-    var res = try shell(alloc, "/tmp", .{ .name = "shell", .arguments = "{\"command\":\"echo start && rm -rf /\"}" }, .process);
+    var res = try shell(alloc, "/tmp", .{ .name = "shell", .arguments = "{\"command\":\"echo start && rm -rf /\"}" }, .process, "");
     defer freeResult(alloc, &res);
     try std.testing.expect(!res.success);
     try std.testing.expect(std.mem.indexOf(u8, res.err_msg.?, "blocked by sandbox policy") != null);
@@ -710,7 +866,7 @@ test "shell sandbox process mode denies destructive command" {
 
 test "shell sandbox process mode still runs benign commands" {
     const alloc = std.testing.allocator;
-    var res = try shell(alloc, "/tmp", .{ .name = "shell", .arguments = "{\"command\":\"echo sandboxed-ok\"}" }, .process);
+    var res = try shell(alloc, "/tmp", .{ .name = "shell", .arguments = "{\"command\":\"echo sandboxed-ok\"}" }, .process, "");
     defer freeResult(alloc, &res);
     try std.testing.expect(res.success);
     try std.testing.expect(std.mem.indexOf(u8, res.output, "sandboxed-ok") != null);
@@ -718,8 +874,171 @@ test "shell sandbox process mode still runs benign commands" {
 
 test "glob matches zig files" {
     const alloc = std.testing.allocator;
-    var res = try glob(alloc, "/tmp", .{ .name = "glob", .arguments = "{\"pattern\":\"**/*.zig\",\"path\":\"/tmp\"}" });
+    var res = try glob(alloc, "/tmp", .{ .name = "glob", .arguments = "{\"pattern\":\"**/*.zig\",\"path\":\"/tmp\"}" }, .none, "");
     defer freeResult(alloc, &res);
     // We only assert it returns without error (no .zig files may exist).
     try std.testing.expect(res.success);
+}
+
+test "grep and glob refuse a path outside the workspace" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const ws = "/tmp/zh_search_ws";
+    const outside = "/tmp/zh_search_out";
+    ensureDir(alloc, ws);
+    ensureDir(alloc, outside);
+    try writeFileC(alloc, io, ws ++ "/note.txt", "inside-token\n");
+    try writeFileC(alloc, io, outside ++ "/secret.txt", "secret-token\n");
+    _ = c.unlink("/tmp/zh_search_ws/outlink");
+    if (c.symlink("/tmp/zh_search_out", "/tmp/zh_search_ws/outlink") != 0) return error.TestUnexpectedResult;
+
+    var leaked = try grepTool(alloc, io, ws, .{
+        .name = "grep",
+        .arguments = "{\"pattern\":\"secret-token\",\"path\":\"/tmp/zh_search_out\"}",
+    }, .none, "");
+    defer freeResult(alloc, &leaked);
+    try std.testing.expect(!leaked.success);
+    try std.testing.expect(std.mem.indexOf(u8, leaked.output, "secret-token") == null);
+
+    var via_link = try grepTool(alloc, io, ws, .{
+        .name = "grep",
+        .arguments = "{\"pattern\":\"secret-token\",\"path\":\"outlink\"}",
+    }, .none, "");
+    defer freeResult(alloc, &via_link);
+    try std.testing.expect(!via_link.success);
+    try std.testing.expect(std.mem.indexOf(u8, via_link.output, "secret-token") == null);
+
+    var globbed = try glob(alloc, ws, .{
+        .name = "glob",
+        .arguments = "{\"pattern\":\"**/*\",\"path\":\"/tmp/zh_search_out\"}",
+    }, .none, "");
+    defer freeResult(alloc, &globbed);
+    try std.testing.expect(!globbed.success);
+    try std.testing.expect(std.mem.indexOf(u8, globbed.output, "secret.txt") == null);
+
+    var inside = try grepTool(alloc, io, ws, .{
+        .name = "grep",
+        .arguments = "{\"pattern\":\"inside-token\"}",
+    }, .none, "");
+    defer freeResult(alloc, &inside);
+    try std.testing.expect(inside.success);
+    try std.testing.expect(std.mem.indexOf(u8, inside.output, "inside-token") != null);
+}
+
+test "grep keeps a newline inside a file name and drops paths outside the workspace" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const stamp = clib.nowTimestamp();
+    var ws_buf: [80]u8 = undefined;
+    const ws = std.fmt.bufPrint(&ws_buf, "/tmp/zh_grep_nl_{d}", .{stamp}) catch return error.TestUnexpectedResult;
+    var secret_buf: [80]u8 = undefined;
+    const secret = std.fmt.bufPrint(&secret_buf, "/tmp/zh_grep_sec_{d}", .{stamp}) catch return error.TestUnexpectedResult;
+    ensureDir(alloc, ws);
+    const named = try std.fmt.allocPrint(alloc, "{s}/weird\nname.txt", .{ws});
+    defer alloc.free(named);
+    defer {
+        std.Io.Dir.deleteFile(.cwd(), io, named) catch {};
+        std.Io.Dir.deleteFile(.cwd(), io, secret) catch {};
+        var ws_z: [96]u8 = undefined;
+        if (ws.len + 1 <= ws_z.len) {
+            @memcpy(ws_z[0..ws.len], ws);
+            ws_z[ws.len] = 0;
+            _ = c.rmdir(ws_z[0..ws.len :0].ptr);
+        }
+    }
+    try writeFileC(alloc, io, named, "newline-token\n");
+    try writeFileC(alloc, io, secret, "secret-token\n");
+
+    const outside_rel = try std.fmt.allocPrint(alloc, "../{s}", .{std.fs.path.basename(secret)});
+    defer alloc.free(outside_rel);
+    try std.testing.expect((try confinedFindPath(alloc, ws, ws, outside_rel)) == null);
+    const kept = (try confinedFindPath(alloc, ws, ws, "./weird\nname.txt")).?;
+    defer alloc.free(kept);
+
+    var found = try grepTool(alloc, io, ws, .{
+        .name = "grep",
+        .arguments = "{\"pattern\":\"newline-token\"}",
+    }, .none, "");
+    defer freeResult(alloc, &found);
+    try std.testing.expect(found.success);
+    try std.testing.expect(std.mem.indexOf(u8, found.output, "newline-token") != null);
+    try std.testing.expect(std.mem.indexOf(u8, found.output, "secret-token") == null);
+}
+
+fn expectArgv(alloc: std.mem.Allocator, cwd: []const u8, argv: []const []const u8) !void {
+    var res = try runArgv(alloc, cwd, argv, .none, "");
+    defer freeResult(alloc, &res);
+    try std.testing.expect(res.success);
+}
+
+test "probe git_commit does not write the shared git directory" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const stamp = clib.nowTimestamp();
+    var repo_buf: [80]u8 = undefined;
+    const repo = std.fmt.bufPrint(&repo_buf, "/tmp/zh_rsi_git_{d}", .{stamp}) catch return error.TestUnexpectedResult;
+    var wt_open_buf: [80]u8 = undefined;
+    const wt_open = std.fmt.bufPrint(&wt_open_buf, "/tmp/zh_rsi_wt_open_{d}", .{stamp}) catch return error.TestUnexpectedResult;
+    var wt_probe_buf: [80]u8 = undefined;
+    const wt_probe = std.fmt.bufPrint(&wt_probe_buf, "/tmp/zh_rsi_wt_probe_{d}", .{stamp}) catch return error.TestUnexpectedResult;
+    defer {
+        const gone = runArgv(alloc, "/tmp", &.{ "rm", "-rf", repo, wt_open, wt_probe }, .none, "") catch null;
+        if (gone) |g| {
+            var copy = g;
+            freeResult(alloc, &copy);
+        }
+    }
+
+    try expectArgv(alloc, "/tmp", &.{ "git", "init", repo });
+    try expectArgv(alloc, repo, &.{ "git", "config", "user.email", "probe@example.com" });
+    try expectArgv(alloc, repo, &.{ "git", "config", "user.name", "probe" });
+    try expectArgv(alloc, repo, &.{ "git", "config", "commit.gpgsign", "false" });
+    const readme = try std.fmt.allocPrint(alloc, "{s}/README", .{repo});
+    defer alloc.free(readme);
+    try writeFileC(alloc, io, readme, "base\n");
+    try expectArgv(alloc, repo, &.{ "git", "add", "README" });
+    try expectArgv(alloc, repo, &.{ "git", "commit", "-m", "base" });
+    try expectArgv(alloc, repo, &.{ "git", "worktree", "add", "--detach", wt_open });
+    try expectArgv(alloc, repo, &.{ "git", "worktree", "add", "--detach", wt_probe });
+
+    const extra_open = try std.fmt.allocPrint(alloc, "{s}/extra.txt", .{wt_open});
+    defer alloc.free(extra_open);
+    try writeFileC(alloc, io, extra_open, "open\n");
+    const extra_probe = try std.fmt.allocPrint(alloc, "{s}/extra.txt", .{wt_probe});
+    defer alloc.free(extra_probe);
+    try writeFileC(alloc, io, extra_probe, "probe\n");
+
+    var open_before = try runArgv(alloc, wt_open, &.{ "git", "rev-parse", "HEAD" }, .none, "");
+    defer freeResult(alloc, &open_before);
+    var probe_before = try runArgv(alloc, wt_probe, &.{ "git", "rev-parse", "HEAD" }, .none, "");
+    defer freeResult(alloc, &probe_before);
+    try std.testing.expect(open_before.success);
+    try std.testing.expect(probe_before.success);
+
+    var open_commit = try execute(alloc, io, wt_open, .{
+        .name = "git_commit",
+        .arguments = "{\"message\":\"open-should-land\"}",
+    }, .none, "");
+    defer freeResult(alloc, &open_commit);
+    try std.testing.expect(open_commit.success);
+
+    var probe_commit = try execute(alloc, io, wt_probe, .{
+        .name = "git_commit",
+        .arguments = "{\"message\":\"probe-should-not-land\"}",
+    }, .probe, "");
+    defer freeResult(alloc, &probe_commit);
+
+    var open_after = try runArgv(alloc, wt_open, &.{ "git", "rev-parse", "HEAD" }, .none, "");
+    defer freeResult(alloc, &open_after);
+    var probe_after = try runArgv(alloc, wt_probe, &.{ "git", "rev-parse", "HEAD" }, .none, "");
+    defer freeResult(alloc, &probe_after);
+    try std.testing.expect(open_after.success);
+    try std.testing.expect(probe_after.success);
+    try std.testing.expect(!std.mem.eql(u8, std.mem.trimEnd(u8, open_before.output, "\n"), std.mem.trimEnd(u8, open_after.output, "\n")));
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, probe_before.output, "\n"), std.mem.trimEnd(u8, probe_after.output, "\n"));
+    var landed = try runArgv(alloc, repo, &.{ "git", "log", "--all", "--oneline" }, .none, "");
+    defer freeResult(alloc, &landed);
+    try std.testing.expect(landed.success);
+    try std.testing.expect(std.mem.indexOf(u8, landed.output, "probe-should-not-land") == null);
+    try std.testing.expect(std.mem.indexOf(u8, landed.output, "open-should-land") != null);
 }

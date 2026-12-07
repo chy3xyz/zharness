@@ -56,8 +56,22 @@ pub fn transcriptDir(alloc: std.mem.Allocator, cwd: []const u8) ![]u8 {
     return std.fmt.allocPrint(alloc, "{s}/.zharness/sessions", .{cwd});
 }
 
+/// Session ids are a single path segment: letters, digits, `_`, and `-`.
+/// Same alphabet as `server/api.zig` `validSessionId`. Anything else
+/// (`/`, `\`, `..`, empty) is rejected so a transcript path cannot leave
+/// `<cwd>/.zharness/sessions`.
+pub fn validId(id: []const u8) bool {
+    if (id.len == 0 or id.len > 128) return false;
+    for (id) |c| switch (c) {
+        'A'...'Z', 'a'...'z', '0'...'9', '_', '-' => {},
+        else => return false,
+    };
+    return true;
+}
+
 /// Path of one transcript file.
 pub fn transcriptPath(alloc: std.mem.Allocator, cwd: []const u8, id: []const u8) ![]u8 {
+    if (!validId(id)) return error.InvalidSessionId;
     return std.fmt.allocPrint(alloc, "{s}/.zharness/sessions/{s}.json", .{ cwd, id });
 }
 
@@ -141,6 +155,17 @@ pub fn parseTranscript(alloc: std.mem.Allocator, raw: []const u8) ![]MsgRec {
     return out.toOwnedSlice(alloc);
 }
 
+test "transcriptPath rejects a path-shaped session id" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    try testing.expectError(error.InvalidSessionId, transcriptPath(alloc, "/tmp/zh_sess_ws", "../../zh_sess_secret"));
+    try testing.expectError(error.InvalidSessionId, transcriptPath(alloc, "/tmp/zh_sess_ws", ".."));
+    try testing.expectError(error.InvalidSessionId, transcriptPath(alloc, "/tmp/zh_sess_ws", ""));
+    const ok = try transcriptPath(alloc, "/tmp/zh_sess_ws", "zh_sq_a");
+    defer alloc.free(ok);
+    try testing.expectEqualStrings("/tmp/zh_sess_ws/.zharness/sessions/zh_sq_a.json", ok);
+}
+
 test "loadTranscript reads the JSONL log when the legacy JSON is absent" {
     const testing = std.testing;
     const alloc = testing.allocator;
@@ -192,7 +217,9 @@ pub fn listSessionIds(io: std.Io, alloc: std.mem.Allocator, dir_path: []const u8
     while (it.next(io) catch null) |entry| {
         const name = entry.name;
         if (!std.mem.endsWith(u8, name, ".json")) continue;
-        try out.append(alloc, try alloc.dupe(u8, name[0 .. name.len - ".json".len]));
+        const stem = name[0 .. name.len - ".json".len];
+        if (!validId(stem)) continue;
+        try out.append(alloc, try alloc.dupe(u8, stem));
     }
     std.mem.sort([]const u8, out.items, {}, lessStr);
     return out.toOwnedSlice(alloc);

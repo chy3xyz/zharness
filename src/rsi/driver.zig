@@ -2,21 +2,49 @@ const std = @import("std");
 const patch = @import("patch.zig");
 
 /// System prompt for the single propose call. The model must emit only the
-/// candidates object; task text and recall hints are supplied separately.
+/// candidates object; task text, the standing harness, and recall hints are
+/// supplied separately.
 pub const propose_prompt =
     \\Propose exactly two harness patches for the user's task.
     \\Reply with only a JSON object of this shape and no other text:
     \\{"candidates":[{"kind":"append_instruction","text":"..."},{"kind":"prepend_checklist","steps":["..."]},{"kind":"tool_order","tools":["..."]},{"kind":"retry_policy","policy":"none"}]}
     \\Use exactly two candidates. kind is one of append_instruction, prepend_checklist, tool_order, retry_policy.
     \\retry_policy policy is none, once_on_error, or verify_before_edit.
+    \\A standing harness, when listed, is already applied. Prefer a different kind, or a replacement that is clearly about this task.
     \\Do not add markdown, explanation, or a third candidate.
 ;
 
 /// System prompt for the single judge call. The model must emit only a verdict.
 pub const judge_prompt =
     \\Compare probe A and probe B with leaving the harness unchanged.
+    \\The user message starts with the task. Each probe lists tools in call order, an error count, whether it hit the turn cap, and its answer.
+    \\A probe marked (none) failed. Do not choose that side.
     \\Reply with only one token: a, b, or baseline.
 ;
+
+/// Bytes of a probe answer included in the judge prompt.
+pub const trace_text_cap: usize = 2000;
+
+/// Render one probe for the judge. A null trace is an absent side.
+pub fn renderTrace(alloc: std.mem.Allocator, label: []const u8, trace: ?Trace) ![]u8 {
+    const side = trace orelse return std.fmt.allocPrint(alloc, "{s}:\n(none)\n", .{label});
+    const tools = if (side.tool_names.len == 0) "(none)" else side.tool_names;
+    const text = if (side.final_text.len > trace_text_cap) side.final_text[0..trace_text_cap] else side.final_text;
+    const cap = if (side.truncated) "true" else "false";
+    return std.fmt.allocPrint(alloc, "{s}:\ntools: {s}\nerrors: {d}\ntruncated: {s}\nanswer: {s}\n", .{
+        label, tools, side.errors, cap, text,
+    });
+}
+
+/// Task plus both probe summaries. The task is capped the same way as an answer.
+pub fn renderJudgeUser(alloc: std.mem.Allocator, task: []const u8, a: ?Trace, b: ?Trace) ![]u8 {
+    const task_text = if (task.len > trace_text_cap) task[0..trace_text_cap] else task;
+    const left = try renderTrace(alloc, "Probe A", a);
+    defer alloc.free(left);
+    const right = try renderTrace(alloc, "Probe B", b);
+    defer alloc.free(right);
+    return std.fmt.allocPrint(alloc, "Task:\n{s}\n\n{s}\n{s}", .{ task_text, left, right });
+}
 
 pub const Verdict = enum { a, b, baseline };
 
@@ -34,10 +62,18 @@ pub fn parseVerdict(text: []const u8) error{BadVerdict}!Verdict {
         std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n")
     else
         trimmed;
-    if (std.mem.eql(u8, bare, "a")) return .a;
-    if (std.mem.eql(u8, bare, "b")) return .b;
-    if (std.mem.eql(u8, bare, "baseline")) return .baseline;
+    if (tokenEq(bare, "a")) return .a;
+    if (tokenEq(bare, "b")) return .b;
+    if (tokenEq(bare, "baseline")) return .baseline;
     return error.BadVerdict;
+}
+
+fn tokenEq(got: []const u8, want: []const u8) bool {
+    if (got.len != want.len) return false;
+    for (got, want) |g, w| {
+        if (std.ascii.toLower(g) != w) return false;
+    }
+    return true;
 }
 
 pub fn commitOutcome(verdict: Verdict, real_run_ok: bool) Commit {
@@ -134,7 +170,8 @@ pub fn decide(
 
     var candidates = try patch.parseCandidates(alloc, proposed, enabled_tools);
     defer candidates.deinit(alloc);
-    if (candidates.accepted.len < 1) return noneDecision();
+    // Failure path: fewer than two legal patches means baseline, no probes.
+    if (candidates.accepted.len != 2) return noneDecision();
 
     var live: [2]?Trace = .{ null, null };
     for (candidates.accepted, 0..) |_, index| {
@@ -335,6 +372,172 @@ fn removeTree(io: std.Io, abs: []const u8) void {
     std.Io.Dir.deleteTree(parent, io, abs[slash + 1 ..]) catch {};
 }
 
+extern "c" fn kill(pid: c_int, sig: c_int) c_int;
+
+fn lastErrno() c_int {
+    return std.c._errno().*;
+}
+
+/// `zh_rsi_<pid>_<seq>` → pid. Anything else, including pid 0 and 1, is ignored.
+pub fn parseIsolatePid(name: []const u8) ?i32 {
+    const prefix = "zh_rsi_";
+    if (!std.mem.startsWith(u8, name, prefix)) return null;
+    const rest = name[prefix.len..];
+    const us = std.mem.indexOfScalar(u8, rest, '_') orelse return null;
+    if (us == 0 or us + 1 >= rest.len) return null;
+    const pid = std.fmt.parseInt(i32, rest[0..us], 10) catch return null;
+    if (pid <= 1) return null;
+    for (rest[us + 1 ..]) |ch| {
+        if (ch < '0' or ch > '9') return null;
+    }
+    return pid;
+}
+
+fn pidAlive(pid: i32) bool {
+    if (pid <= 1) return true;
+    if (kill(@intCast(pid), 0) == 0) return true;
+    const esrch: c_int = 3;
+    return lastErrno() != esrch;
+}
+
+fn runQuiet(io: std.Io, cwd_path: []const u8, argv: []const []const u8) bool {
+    var child = std.process.spawn(io, .{
+        .argv = argv,
+        .cwd = .{ .path = cwd_path },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return false;
+    const term = child.wait(io) catch {
+        child.kill(io);
+        return false;
+    };
+    return term.success();
+}
+
+fn tmpIsolatePid(path: []const u8) ?i32 {
+    const name = if (std.mem.startsWith(u8, path, "/private/tmp/"))
+        path["/private/tmp/".len..]
+    else if (std.mem.startsWith(u8, path, "/tmp/"))
+        path["/tmp/".len..]
+    else
+        return null;
+    if (std.mem.indexOfScalar(u8, name, '/') != null) return null;
+    return parseIsolatePid(name);
+}
+
+fn worktreePathFromGitdir(text: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (!std.mem.startsWith(u8, trimmed, "/")) return null;
+    const suffix = "/.git";
+    if (!std.mem.endsWith(u8, trimmed, suffix)) return null;
+    return trimmed[0 .. trimmed.len - suffix.len];
+}
+
+fn resolveGitDir(alloc: std.mem.Allocator, io: std.Io, repo_cwd: []const u8) ?[]u8 {
+    const dot = std.fmt.allocPrint(alloc, "{s}/.git", .{repo_cwd}) catch return null;
+    if (std.Io.Dir.openDir(std.Io.Dir.cwd(), io, dot, .{})) |opened| {
+        var dir = opened;
+        dir.close(io);
+        return dot;
+    } else |_| {}
+    const text = std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, dot, alloc, .limited(4096)) catch {
+        alloc.free(dot);
+        return null;
+    };
+    defer alloc.free(text);
+    alloc.free(dot);
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    const prefix = "gitdir: ";
+    if (!std.mem.startsWith(u8, trimmed, prefix)) return null;
+    const path = std.mem.trim(u8, trimmed[prefix.len..], " \t\r\n");
+    if (path.len == 0 or path[0] != '/') return null;
+    return alloc.dupe(u8, path) catch null;
+}
+
+/// Drop worktree registrations for dead `/tmp/zh_rsi_*` probes, including ones
+/// whose directory was already deleted.
+fn reapRegisteredWorktrees(alloc: std.mem.Allocator, io: std.Io, repo_cwd: []const u8) void {
+    const git_dir = resolveGitDir(alloc, io, repo_cwd) orelse return;
+    defer alloc.free(git_dir);
+    const admin = std.fmt.allocPrint(alloc, "{s}/worktrees", .{git_dir}) catch return;
+    defer alloc.free(admin);
+    var dir = std.Io.Dir.openDir(std.Io.Dir.cwd(), io, admin, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |name| alloc.free(name);
+        names.deinit(alloc);
+    }
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .directory) continue;
+        const owned = alloc.dupe(u8, entry.name) catch continue;
+        names.append(alloc, owned) catch {
+            alloc.free(owned);
+            continue;
+        };
+    }
+    const self_pid: i32 = @intCast(std.c.getpid());
+    for (names.items) |name| {
+        const gitdir_path = std.fmt.allocPrint(alloc, "{s}/{s}/gitdir", .{ admin, name }) catch continue;
+        defer alloc.free(gitdir_path);
+        const text = std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, gitdir_path, alloc, .limited(4096)) catch continue;
+        defer alloc.free(text);
+        const wt_const = worktreePathFromGitdir(text) orelse continue;
+        const pid = tmpIsolatePid(wt_const) orelse continue;
+        if (pid == self_pid or pidAlive(pid)) continue;
+        const wt = alloc.dupe(u8, wt_const) catch continue;
+        defer alloc.free(wt);
+        const argv = [_][]const u8{ "git", "worktree", "remove", "--force", wt };
+        _ = runQuiet(io, repo_cwd, &argv);
+        removeTree(io, wt);
+        const slot = std.fmt.allocPrint(alloc, "{s}/{s}", .{ admin, name }) catch continue;
+        defer alloc.free(slot);
+        removeTree(io, slot);
+    }
+}
+
+/// Delete `/tmp/zh_rsi_<pid>_<seq>` directories whose pid is no longer running.
+/// A dead probe that still has a worktree registration in `repo_cwd` is removed
+/// with `git worktree remove --force`, even when the directory is already gone.
+/// The current process's own isolates are left in place.
+pub fn reapStaleIsolates(alloc: std.mem.Allocator, io: std.Io, repo_cwd: []const u8) void {
+    var dir = std.Io.Dir.openDir(std.Io.Dir.cwd(), io, "/tmp", .{ .iterate = true }) catch {
+        if (repo_cwd.len > 0 and isGitRepo(repo_cwd)) reapRegisteredWorktrees(alloc, io, repo_cwd);
+        return;
+    };
+    defer dir.close(io);
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |name| alloc.free(name);
+        names.deinit(alloc);
+    }
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .directory) continue;
+        const pid = parseIsolatePid(entry.name) orelse continue;
+        if (pid == std.c.getpid()) continue;
+        if (pidAlive(pid)) continue;
+        const owned = alloc.dupe(u8, entry.name) catch continue;
+        names.append(alloc, owned) catch {
+            alloc.free(owned);
+            continue;
+        };
+    }
+    const git = repo_cwd.len > 0 and isGitRepo(repo_cwd);
+    for (names.items) |name| {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dest = std.fmt.bufPrint(&buf, "/tmp/{s}", .{name}) catch continue;
+        if (git) {
+            const argv = [_][]const u8{ "git", "worktree", "remove", "--force", dest };
+            _ = runQuiet(io, repo_cwd, &argv);
+        }
+        removeTree(io, dest);
+    }
+    if (git) reapRegisteredWorktrees(alloc, io, repo_cwd);
+}
+
 test "parseVerdict accepts a, b, or baseline" {
     try std.testing.expectEqual(Verdict.a, try parseVerdict("a"));
     try std.testing.expectEqual(Verdict.b, try parseVerdict("b"));
@@ -342,6 +545,8 @@ test "parseVerdict accepts a, b, or baseline" {
     try std.testing.expectError(error.BadVerdict, parseVerdict("maybe"));
     try std.testing.expectEqual(Verdict.a, try parseVerdict(" \t\"a\"\r\n"));
     try std.testing.expectEqual(Verdict.baseline, try parseVerdict("\"baseline\""));
+    try std.testing.expectEqual(Verdict.a, try parseVerdict("A"));
+    try std.testing.expectEqual(Verdict.baseline, try parseVerdict("Baseline"));
 }
 
 test "commitOutcome pushes a winner only when the real run succeeds" {
@@ -532,6 +737,74 @@ const valid_pair =
     \\]}
 ;
 
+test "renderTrace lists tools errors and the turn cap" {
+    const alloc = std.testing.allocator;
+    const text = try renderTrace(alloc, "Probe A", .{
+        .tool_names = "file_read,file_edit",
+        .errors = 1,
+        .truncated = true,
+        .final_text = "done",
+    });
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("Probe A:\ntools: file_read,file_edit\nerrors: 1\ntruncated: true\nanswer: done\n", text);
+    const missing = try renderTrace(alloc, "Probe B", null);
+    defer alloc.free(missing);
+    try std.testing.expectEqualStrings("Probe B:\n(none)\n", missing);
+    var long: [2001]u8 = undefined;
+    @memset(&long, 'x');
+    const empty_tools = try renderTrace(alloc, "Probe A", .{
+        .tool_names = "",
+        .errors = 0,
+        .truncated = false,
+        .final_text = &long,
+    });
+    defer alloc.free(empty_tools);
+    const prefix = "Probe A:\ntools: (none)\nerrors: 0\ntruncated: false\nanswer: ";
+    try std.testing.expect(std.mem.startsWith(u8, empty_tools, prefix));
+    const answer = empty_tools[prefix.len..];
+    try std.testing.expectEqual(@as(usize, 2000), answer.len - 1);
+    try std.testing.expect(answer[answer.len - 1] == '\n');
+    try std.testing.expect(std.mem.allEqual(u8, answer[0 .. answer.len - 1], 'x'));
+}
+
+test "renderJudgeUser puts the task ahead of both probes" {
+    const alloc = std.testing.allocator;
+    const text = try renderJudgeUser(alloc, "fix the parser", .{
+        .tool_names = "file_read",
+        .errors = 0,
+        .truncated = false,
+        .final_text = "a-ok",
+    }, null);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings(
+        "Task:\nfix the parser\n\nProbe A:\ntools: file_read\nerrors: 0\ntruncated: false\nanswer: a-ok\n\nProbe B:\n(none)\n",
+        text,
+    );
+    var long: [2001]u8 = undefined;
+    @memset(&long, 't');
+    const capped = try renderJudgeUser(alloc, &long, null, null);
+    defer alloc.free(capped);
+    const marker = std.mem.indexOf(u8, capped, "\n\nProbe A:\n") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 2000), marker - "Task:\n".len);
+}
+
+test "driver keeps baseline when only one patch parses" {
+    const alloc = std.testing.allocator;
+    var hooks = Hooks{
+        .propose_json = "{\"candidates\":[{\"kind\":\"tool_order\",\"tools\":[\"file_read\",\"file_edit\"]}]}",
+        .traces = .{ Trace.empty, Trace.empty },
+        .verdict_text = "a",
+    };
+    const enabled = [_][]const u8{ "file_read", "file_edit" };
+    var decision = try decide(alloc, "debug the parser", &.{}, &enabled, 4, true, proposeHook, probeHook, judgeHook, @ptrCast(&hooks));
+    defer decision.deinit(alloc);
+    try std.testing.expectEqual(Verdict.baseline, decision.verdict);
+    try std.testing.expectEqual(MetaWrite.none, decision.meta);
+    try std.testing.expect(!decision.push);
+    try std.testing.expect(decision.overlay == null);
+    try std.testing.expectEqual(@as(usize, 0), hooks.probes_started);
+}
+
 test "driver keeps baseline when both patches are denied" {
     const alloc = std.testing.allocator;
     var hooks = Hooks{
@@ -635,7 +908,7 @@ test "driver keeps baseline when judge returns JudgeFailed" {
 test "driver frees a copied tool_order after a win" {
     const alloc = std.testing.allocator;
     var hooks = Hooks{
-        .propose_json = "{\"candidates\":[{\"kind\":\"tool_order\",\"tools\":[\"file_read\",\"file_edit\"]}]}",
+        .propose_json = "{\"candidates\":[{\"kind\":\"tool_order\",\"tools\":[\"file_read\",\"file_edit\"]},{\"kind\":\"retry_policy\",\"policy\":\"none\"}]}",
         .traces = .{ Trace.empty, Trace.empty },
         .verdict_text = "a",
     };
@@ -650,4 +923,102 @@ test "driver frees a copied tool_order after a win" {
     try std.testing.expectEqual(@as(usize, 2), names.len);
     try std.testing.expectEqualStrings("file_read", names[0]);
     try std.testing.expectEqualStrings("file_edit", names[1]);
+}
+
+test "parseIsolatePid accepts only zh_rsi pid names" {
+    try std.testing.expectEqual(@as(?i32, 4242), parseIsolatePid("zh_rsi_4242_7"));
+    try std.testing.expect(parseIsolatePid("zh_rsi_1_1") == null);
+    try std.testing.expect(parseIsolatePid("zh_rsi_0_3") == null);
+    try std.testing.expect(parseIsolatePid("zh_rsi_12_x") == null);
+    try std.testing.expect(parseIsolatePid("zh_rsi_nope") == null);
+    try std.testing.expect(parseIsolatePid("note.txt") == null);
+}
+
+fn pathExists(path: []const u8) bool {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (path.len + 1 > buf.len) return false;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return access(buf[0..path.len :0].ptr, 0) == 0;
+}
+
+fn findDeadPid() ?i32 {
+    var pid: i32 = 40000;
+    while (pid > 2) : (pid -= 1) {
+        if (!pidAlive(pid)) return pid;
+    }
+    return null;
+}
+
+test "reapStaleIsolates removes a dead probe and keeps a live one" {
+    const alloc = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const dead = findDeadPid() orelse return error.TestUnexpectedResult;
+    const stamp = nowSecs();
+    const dead_path = try std.fmt.allocPrint(alloc, "/tmp/zh_rsi_{d}_{d}", .{ dead, stamp });
+    defer alloc.free(dead_path);
+    const live_path = try std.fmt.allocPrint(alloc, "/tmp/zh_rsi_{d}_{d}", .{ std.c.getpid(), stamp });
+    defer alloc.free(live_path);
+    const nope = try std.fmt.allocPrint(alloc, "/tmp/zh_rsi_nope_{d}", .{stamp});
+    defer alloc.free(nope);
+    const repo = try std.fmt.allocPrint(alloc, "/tmp/zh_reap_repo_{d}", .{stamp});
+    defer alloc.free(repo);
+    const wt = try std.fmt.allocPrint(alloc, "/tmp/zh_rsi_{d}_{d}", .{ dead, stamp + 1 });
+    defer alloc.free(wt);
+    const gone = try std.fmt.allocPrint(alloc, "/tmp/zh_rsi_{d}_{d}", .{ dead, stamp + 2 });
+    defer alloc.free(gone);
+    const keep = try std.fmt.allocPrint(alloc, "/tmp/zh_rsi_{d}_{d}", .{ std.c.getpid(), stamp + 3 });
+    defer alloc.free(keep);
+    defer {
+        removeTree(io, dead_path);
+        removeTree(io, live_path);
+        removeTree(io, nope);
+        removeTree(io, wt);
+        removeTree(io, gone);
+        removeTree(io, keep);
+        removeTree(io, repo);
+    }
+
+    try std.Io.Dir.createDirPath(std.Io.Dir.cwd(), io, dead_path);
+    try std.Io.Dir.createDirPath(std.Io.Dir.cwd(), io, live_path);
+    try std.Io.Dir.createDirPath(std.Io.Dir.cwd(), io, nope);
+    try std.Io.Dir.createDirPath(std.Io.Dir.cwd(), io, repo);
+    const marker = try std.fmt.allocPrint(alloc, "{s}/marker.txt", .{dead_path});
+    defer alloc.free(marker);
+    try std.Io.Dir.writeFile(std.Io.Dir.cwd(), io, .{ .sub_path = marker, .data = "stale\n" });
+
+    try std.testing.expect(runQuiet(io, repo, &.{ "git", "init" }));
+    try std.testing.expect(runQuiet(io, repo, &.{ "git", "config", "user.email", "probe@example.com" }));
+    try std.testing.expect(runQuiet(io, repo, &.{ "git", "config", "user.name", "probe" }));
+    const readme = try std.fmt.allocPrint(alloc, "{s}/README", .{repo});
+    defer alloc.free(readme);
+    try std.Io.Dir.writeFile(std.Io.Dir.cwd(), io, .{ .sub_path = readme, .data = "base\n" });
+    try std.testing.expect(runQuiet(io, repo, &.{ "git", "add", "README" }));
+    try std.testing.expect(runQuiet(io, repo, &.{ "git", "commit", "-m", "base" }));
+    try std.testing.expect(runQuiet(io, repo, &.{ "git", "worktree", "add", "--detach", wt }));
+    try std.testing.expect(pathExists(wt));
+    try std.testing.expect(runQuiet(io, repo, &.{ "git", "worktree", "add", "--detach", gone }));
+    try std.testing.expect(runQuiet(io, repo, &.{ "git", "worktree", "add", "--detach", keep }));
+    const gone_meta = try std.fmt.allocPrint(alloc, "{s}/.git/worktrees/{s}", .{ repo, std.fs.path.basename(gone) });
+    defer alloc.free(gone_meta);
+    const keep_meta = try std.fmt.allocPrint(alloc, "{s}/.git/worktrees/{s}", .{ repo, std.fs.path.basename(keep) });
+    defer alloc.free(keep_meta);
+    removeTree(io, gone);
+    try std.testing.expect(!pathExists(gone));
+    try std.testing.expect(pathExists(gone_meta));
+
+    reapStaleIsolates(alloc, io, repo);
+
+    try std.testing.expect(!pathExists(dead_path));
+    try std.testing.expect(!pathExists(wt));
+    try std.testing.expect(pathExists(live_path));
+    try std.testing.expect(pathExists(nope));
+    const meta = try std.fmt.allocPrint(alloc, "{s}/.git/worktrees/{s}", .{ repo, std.fs.path.basename(wt) });
+    defer alloc.free(meta);
+    try std.testing.expect(!pathExists(meta));
+    try std.testing.expect(!pathExists(gone_meta));
+    try std.testing.expect(pathExists(keep));
+    try std.testing.expect(pathExists(keep_meta));
 }

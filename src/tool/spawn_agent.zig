@@ -113,7 +113,7 @@ pub fn execThunk(d: *subagent.SubAgentDeps, call: model_mod.ToolCall) anyerror!s
     const r = try builtin.execute(d.alloc, env.io, env.cwd, .{
         .name = call.name,
         .arguments = call.arguments,
-    }, env.sandbox_mode);
+    }, env.sandbox_mode, "");
     return .{ .success = r.success, .output = r.output };
 }
 

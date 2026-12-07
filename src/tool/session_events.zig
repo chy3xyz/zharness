@@ -83,6 +83,7 @@ fn readEvents(a: std.mem.Allocator, io: std.Io, cwd: []const u8, args: []const u
     const sid = (try model.extractStringField(a, args, "sessionId")) orelse
         return fail(a, "session_event_read: missing 'sessionId'");
     defer a.free(sid);
+    if (!apx_sessions.validId(sid)) return fail(a, "session_event_read: bad session id");
     const limit = parseLimit(args) orelse return fail(a, "session_event_read: limit must be 1..200");
     var from_seq: i64 = 0;
     if (jsonx.getInt(args, "from_seq")) |v| from_seq = v;
@@ -141,6 +142,7 @@ fn searchEvents(a: std.mem.Allocator, io: std.Io, cwd: []const u8, args: []const
     var more = false;
 
     if (sid) |s| {
+        if (!apx_sessions.validId(s)) return fail(a, "session_event_search: bad session id");
         more = try scanSession(a, io, cwd, s, query, limit, &out, &shown);
     } else {
         const dir = try apx_sessions.transcriptDir(a, cwd);
@@ -211,6 +213,7 @@ fn traceSession(a: std.mem.Allocator, io: std.Io, cwd: []const u8, args: []const
     const sid = (try model.extractStringField(a, args, "sessionId")) orelse
         return fail(a, "session_trace: missing 'sessionId'");
     defer a.free(sid);
+    if (!apx_sessions.validId(sid)) return fail(a, "session_trace: bad session id");
     const limit = parseLimit(args) orelse return fail(a, "session_trace: limit must be 1..200");
 
     const path = try logPath(a, cwd, sid);
@@ -349,4 +352,16 @@ test "session_trace summarizes roles and tool calls" {
     try testing.expect(std.mem.indexOf(u8, r.output, "\"assistant\":1") != null);
     try testing.expect(std.mem.indexOf(u8, r.output, "\"tool\":1") != null);
     try testing.expect(std.mem.indexOf(u8, r.output, "\"toolCalls\":1") != null);
+}
+
+test "session event tools reject a path-shaped id" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var r = try execute(a, io, "/tmp/zh_evt_ws", .{
+        .name = "session_event_read",
+        .arguments = "{\"sessionId\":\"../../secret\"}",
+    });
+    defer freeResult(a, &r);
+    try testing.expect(!r.success);
+    try testing.expect(std.mem.indexOf(u8, r.err_msg.?, "bad session id") != null);
 }
