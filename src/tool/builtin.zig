@@ -874,10 +874,29 @@ test "shell sandbox process mode still runs benign commands" {
 
 test "glob matches zig files" {
     const alloc = std.testing.allocator;
-    var res = try glob(alloc, "/tmp", .{ .name = "glob", .arguments = "{\"pattern\":\"**/*.zig\",\"path\":\"/tmp\"}" }, .none, "");
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // Deterministic fixture: a CI runner's /tmp may contain no .zig file at
+    // all, which made the old version of this test environment-dependent.
+    const ws = "/tmp/zh_glob_ws";
+    ensureDir(alloc, ws);
+    try writeFileC(alloc, io, ws ++ "/probe.zig", "pub const probe = 1;\n");
+    defer {
+        _ = c.unlink(ws ++ "/probe.zig");
+        var ws_z: [64]u8 = undefined;
+        if (ws.len + 1 <= ws_z.len) {
+            @memcpy(ws_z[0..ws.len], ws);
+            ws_z[ws.len] = 0;
+            _ = c.rmdir(ws_z[0..ws.len :0].ptr);
+        }
+    }
+
+    var res = try glob(alloc, ws, .{
+        .name = "glob",
+        .arguments = "{\"pattern\":\"**/*.zig\",\"path\":\".\"}",
+    }, .none, "");
     defer freeResult(alloc, &res);
-    // We only assert it returns without error (no .zig files may exist).
     try std.testing.expect(res.success);
+    try std.testing.expect(std.mem.indexOf(u8, res.output, "probe.zig") != null);
 }
 
 test "grep and glob refuse a path outside the workspace" {
