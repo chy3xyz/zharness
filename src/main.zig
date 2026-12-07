@@ -2413,6 +2413,8 @@ pub const Built = struct {
     spawn_client: ?*model.ChatClient = null,
     spawn_env: ?*spawn_agent.SpawnEnv = null,
     spawn_deps: ?*spawn_agent.SpawnDeps = null,
+    /// run_code wiring slot; freed by deinit (clearCtx only clears the slot).
+    rc_deps: ?*run_code.Deps = null,
     /// Live MCP stdio clients (one per --mcp server), torn down last.
     mcp_clients: []*mcp_mod.McpClient = &.{},
     plugins: ?*plugin_loader.PluginRegistry = null,
@@ -2427,6 +2429,7 @@ pub const Built = struct {
             // d.deps.tools points at Built.tools — owned and freed there.
             alloc.destroy(d);
         }
+        if (self.rc_deps) |d| alloc.destroy(d);
         if (self.spawn_env) |e| alloc.destroy(e);
         if (self.spawn_client) |c| {
             c.* = undefined; // client has no deinit (plain value type)
@@ -2986,6 +2989,7 @@ fn buildLoop(alloc: std.mem.Allocator, cfg: *config.Config, opts: LoopOpts) !Bui
         .spawn_client = spawn_client,
         .spawn_env = spawn_env,
         .spawn_deps = spawn_deps,
+        .rc_deps = rc_deps,
         .mcp_clients = mcp_clients,
         .plugins = plugins_reg,
         .wasm = wasm_reg,

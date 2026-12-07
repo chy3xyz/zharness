@@ -23,10 +23,12 @@ pub const ToolResult = struct {
     output: []const u8,
     err_msg: ?[]const u8 = null,
 
-    pub fn format(self: *const ToolResult, alloc: std.mem.Allocator) []const u8 {
-        if (self.success) return alloc.dupe(u8, self.output) catch self.output;
+    /// Owned, printable form of the result. The caller frees it; OOM is
+    /// propagated so the return value is never a borrowed fallback.
+    pub fn format(self: *const ToolResult, alloc: std.mem.Allocator) ![]const u8 {
+        if (self.success) return alloc.dupe(u8, self.output);
         const msg = self.err_msg orelse "error";
-        return std.fmt.allocPrint(alloc, "[error] {s}", .{msg}) catch self.output;
+        return std.fmt.allocPrint(alloc, "[error] {s}", .{msg});
     }
 };
 
@@ -40,7 +42,18 @@ fn resolvePath(alloc: std.mem.Allocator, cwd: []const u8, path: []const u8) ![]c
         const home_slice = std.mem.sliceTo(home, 0);
         return std.fs.path.resolve(alloc, &.{ home_slice, path[2..] });
     }
-    return std.fs.path.resolve(alloc, &.{ cwd, path });
+    // std.fs.path.resolve is purely lexical: with a relative cwd (the config
+    // default is ".") it leaves the result relative, which then fails the
+    // canonical confinement check. Anchor the base first.
+    if (std.fs.path.isAbsolute(cwd)) {
+        return std.fs.path.resolve(alloc, &.{ cwd, path });
+    }
+    const base = dupeCanonical(alloc, cwd) catch |e| switch (e) {
+        error.OutOfMemory, error.NameTooLong => return e,
+        else => return std.fs.path.resolve(alloc, &.{ cwd, path }),
+    };
+    defer alloc.free(base);
+    return std.fs.path.resolve(alloc, &.{ base, path });
 }
 
 fn isInsideWorkspace(resolved: []const u8, cwd: []const u8) bool {
@@ -105,10 +118,9 @@ fn staysInWorkspace(alloc: std.mem.Allocator, cwd: []const u8, resolved: []const
 /// frees the returned slice.
 pub fn confinePath(alloc: std.mem.Allocator, cwd: []const u8, path: []const u8) !?[]const u8 {
     const resolved = try resolvePath(alloc, cwd, path);
-    if (!isInsideWorkspace(resolved, cwd)) {
-        alloc.free(resolved);
-        return null;
-    }
+    // Compare canonical paths only. A lexical prefix check here rejected every
+    // write when cwd was relative (the config default is "."): resolvePath
+    // returns an absolute path, so the raw "." prefix never matched.
     const ok = staysInWorkspace(alloc, cwd, resolved) catch |e| {
         alloc.free(resolved);
         switch (e) {
@@ -121,6 +133,16 @@ pub fn confinePath(alloc: std.mem.Allocator, cwd: []const u8, path: []const u8) 
         return null;
     }
     return resolved;
+}
+
+test "confinePath accepts a relative cwd" {
+    const alloc = std.testing.allocator;
+    // Regression: cwd "." used to fail the lexical prefix check even though
+    // the resolved path is inside the process working directory.
+    const got = (try confinePath(alloc, ".", "zh_confine_probe.txt")) orelse
+        return error.TestUnexpectedResult;
+    defer alloc.free(got);
+    try std.testing.expect(std.mem.endsWith(u8, got, "/zh_confine_probe.txt"));
 }
 
 /// Append `s` single-quoted for /bin/sh consumption ('\'' escaping). Used for

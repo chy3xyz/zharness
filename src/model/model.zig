@@ -673,12 +673,17 @@ pub const ChatClient = struct {
         const name = extractNestedField(obj, "function", "name") orelse return null;
         const raw_args = extractNestedField(obj, "function", "arguments") orelse "";
         // Decode JSON escape sequences (\" → ", \\ → \, etc.) so the
-        // tool executor receives clean JSON it can parse.
+        // tool executor receives clean JSON it can parse. The decoded slice
+        // is transferred into the ToolCall (no second copy).
         const args = try decodeJsonEscapes(self.alloc, raw_args);
+        errdefer self.alloc.free(args);
+        const id_copy = try self.alloc.dupe(u8, id);
+        errdefer self.alloc.free(id_copy);
+        const name_copy = try self.alloc.dupe(u8, name);
         return ToolCall{
-            .id = try self.alloc.dupe(u8, id),
-            .name = try self.alloc.dupe(u8, name),
-            .arguments = try self.alloc.dupe(u8, args),
+            .id = id_copy,
+            .name = name_copy,
+            .arguments = args,
         };
     }
 

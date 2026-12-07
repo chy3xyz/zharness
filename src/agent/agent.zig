@@ -508,10 +508,13 @@ pub const AgentLoop = struct {
                 self.trace.note(self.alloc, tc.name, result.success);
                 defer tool_builtin.freeResult(self.alloc, &result);
 
-                // Feed the result back as a tool message.
+                // Feed the result back as a tool message. format() returns an
+                // owned slice, so transfer it instead of copying it.
+                const content = try result.format(self.alloc);
+                errdefer self.alloc.free(content);
                 const tool_msg = Message{
                     .role = .tool,
-                    .content = try self.alloc.dupe(u8, result.format(self.alloc)),
+                    .content = content,
                     .tool_call_id = try self.alloc.dupe(u8, tc.id),
                 };
                 try self.messages.append(self.alloc, tool_msg);

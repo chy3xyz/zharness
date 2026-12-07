@@ -20,7 +20,7 @@ git clone https://github.com/chy3xyz/zcordis.git ../zcordis
 
 ```bash
 zig build                                  # build ./zig-out/bin/zh
-zig build test                             # full suite (514 tests)
+zig build test                             # full suite (515 tests)
 zig build bench                            # micro-benchmarks (docs/benchmarks.md)
 zig build release                          # 4 stripped artifacts -> zig-out/dist/
 zig build test -Dtest-filter="shell echo"  # a single test by name
@@ -37,7 +37,7 @@ zig fmt src/ test examples/ build.zig      # MUST run before committing Zig chan
 - **No JSON or HTTP library.** HTTPS goes through `curl` via libc `popen`; JSON
   is hand-rolled. Keep new parsing in this style.
 - `src/tests.zig` is the test root that pulls in every module; `zig build test`
-  is the gate and runs 514 tests. The binary installs as `zh` (not `zharness`).
+  is the gate and runs 515 tests. The binary installs as `zh` (not `zharness`).
 - `_ref/` is read-only reference material — do **not** compile it:
   `_ref/deepseek-harness` (original TypeScript project) and `_ref/zeepseek`
   (reusable Zig 0.17 patterns).
