@@ -19,6 +19,7 @@ const mem_working = @import("memory/working.zig");
 const plan_mod = @import("agent/plan.zig");
 const goal_mod = @import("agent/goal.zig");
 const todo_mod = @import("todo/todo.zig");
+const version_mod = @import("version.zig");
 
 // Swarm wave-2 capabilities (dev.md §VI/§XVIII–XXVI/§XXVIII/§XXX).
 const presets_mod = @import("presets.zig");
@@ -2361,6 +2362,7 @@ fn printUsage() void {
         \\  zh workflow <file.json>  Run a step workflow through the agent
         \\  zh plugin list [--dir X] List native plugin tools
         \\  zh plugin exec <name> '<json>'  Invoke a plugin tool directly
+        \\  zh --version             Show the version
         \\  zh --help                Show this help
         \\
         \\Flags (run/chat):
@@ -3718,6 +3720,11 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const sub = args[1];
+
+    if (std.mem.eql(u8, sub, "--version") or std.mem.eql(u8, sub, "-V")) {
+        std.debug.print("zharness {s}\n", .{version_mod.version});
+        return;
+    }
 
     if (std.mem.eql(u8, sub, "--help") or std.mem.eql(u8, sub, "-h")) {
         printUsage();
