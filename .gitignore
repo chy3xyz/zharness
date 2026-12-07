@@ -8,3 +8,4 @@ _ref/
 .build/
 .pnpm-store/
 zh_u.log
+experiments/rsi/.work/

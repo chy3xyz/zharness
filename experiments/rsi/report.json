@@ -1,0 +1,250 @@
+{
+  "modes": [
+    "baseline",
+    "rsi",
+    "rsi_instruction",
+    "rsi_no_judge"
+  ],
+  "results": [
+    {
+      "task": "t1",
+      "mode": "baseline",
+      "ok": false,
+      "exit": 0,
+      "seconds": 0.12,
+      "details": [
+        "missing t1.txt"
+      ],
+      "tail": []
+    },
+    {
+      "task": "t2",
+      "mode": "baseline",
+      "ok": false,
+      "exit": 0,
+      "seconds": 0.1,
+      "details": [
+        "missing t2.txt"
+      ],
+      "tail": []
+    },
+    {
+      "task": "t3",
+      "mode": "baseline",
+      "ok": false,
+      "exit": 0,
+      "seconds": 0.1,
+      "details": [
+        "missing t3.txt"
+      ],
+      "tail": []
+    },
+    {
+      "task": "t4",
+      "mode": "baseline",
+      "ok": false,
+      "exit": 0,
+      "seconds": 0.11,
+      "details": [
+        "missing t4.txt"
+      ],
+      "tail": []
+    },
+    {
+      "task": "t5",
+      "mode": "baseline",
+      "ok": false,
+      "exit": 0,
+      "seconds": 0.08,
+      "details": [
+        "missing t5.txt"
+      ],
+      "tail": []
+    },
+    {
+      "task": "t6",
+      "mode": "baseline",
+      "ok": false,
+      "exit": 0,
+      "seconds": 0.09,
+      "details": [
+        "missing t6.txt"
+      ],
+      "tail": []
+    },
+    {
+      "task": "t1",
+      "mode": "rsi",
+      "ok": true,
+      "exit": 0,
+      "seconds": 0.29,
+      "details": [],
+      "tail": []
+    },
+    {
+      "task": "t2",
+      "mode": "rsi",
+      "ok": true,
+      "exit": 0,
+      "seconds": 0.28,
+      "details": [],
+      "tail": []
+    },
+    {
+      "task": "t3",
+      "mode": "rsi",
+      "ok": true,
+      "exit": 0,
+      "seconds": 0.27,
+      "details": [],
+      "tail": []
+    },
+    {
+      "task": "t4",
+      "mode": "rsi",
+      "ok": true,
+      "exit": 0,
+      "seconds": 0.27,
+      "details": [],
+      "tail": []
+    },
+    {
+      "task": "t5",
+      "mode": "rsi",
+      "ok": true,
+      "exit": 0,
+      "seconds": 0.26,
+      "details": [],
+      "tail": []
+    },
+    {
+      "task": "t6",
+      "mode": "rsi",
+      "ok": true,
+      "exit": 0,
+      "seconds": 0.26,
+      "details": [],
+      "tail": []
+    },
+    {
+      "task": "t1",
+      "mode": "rsi_instruction",
+      "ok": true,
+      "exit": 0,
+      "seconds": 0.26,
+      "details": [],
+      "tail": []
+    },
+    {
+      "task": "t2",
+      "mode": "rsi_instruction",
+      "ok": true,
+      "exit": 0,
+      "seconds": 0.27,
+      "details": [],
+      "tail": []
+    },
+    {
+      "task": "t3",
+      "mode": "rsi_instruction",
+      "ok": true,
+      "exit": 0,
+      "seconds": 0.27,
+      "details": [],
+      "tail": []
+    },
+    {
+      "task": "t4",
+      "mode": "rsi_instruction",
+      "ok": true,
+      "exit": 0,
+      "seconds": 0.27,
+      "details": [],
+      "tail": []
+    },
+    {
+      "task": "t5",
+      "mode": "rsi_instruction",
+      "ok": true,
+      "exit": 0,
+      "seconds": 0.28,
+      "details": [],
+      "tail": []
+    },
+    {
+      "task": "t6",
+      "mode": "rsi_instruction",
+      "ok": true,
+      "exit": 0,
+      "seconds": 0.27,
+      "details": [],
+      "tail": []
+    },
+    {
+      "task": "t1",
+      "mode": "rsi_no_judge",
+      "ok": false,
+      "exit": 0,
+      "seconds": 0.27,
+      "details": [
+        "missing t1.txt"
+      ],
+      "tail": []
+    },
+    {
+      "task": "t2",
+      "mode": "rsi_no_judge",
+      "ok": false,
+      "exit": 0,
+      "seconds": 0.28,
+      "details": [
+        "missing t2.txt"
+      ],
+      "tail": []
+    },
+    {
+      "task": "t3",
+      "mode": "rsi_no_judge",
+      "ok": false,
+      "exit": 0,
+      "seconds": 0.29,
+      "details": [
+        "missing t3.txt"
+      ],
+      "tail": []
+    },
+    {
+      "task": "t4",
+      "mode": "rsi_no_judge",
+      "ok": false,
+      "exit": 0,
+      "seconds": 0.29,
+      "details": [
+        "missing t4.txt"
+      ],
+      "tail": []
+    },
+    {
+      "task": "t5",
+      "mode": "rsi_no_judge",
+      "ok": false,
+      "exit": 0,
+      "seconds": 0.28,
+      "details": [
+        "missing t5.txt"
+      ],
+      "tail": []
+    },
+    {
+      "task": "t6",
+      "mode": "rsi_no_judge",
+      "ok": false,
+      "exit": 0,
+      "seconds": 0.29,
+      "details": [
+        "missing t6.txt"
+      ],
+      "tail": []
+    }
+  ]
+}

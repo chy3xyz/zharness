@@ -1,0 +1,62 @@
+[
+  {
+    "id": "t1",
+    "prompt": "TASK-t1: create t1.txt containing ok",
+    "checks": [
+      {
+        "path": "t1.txt",
+        "contains": "ok"
+      }
+    ]
+  },
+  {
+    "id": "t2",
+    "prompt": "TASK-t2: create t2.txt containing ok",
+    "checks": [
+      {
+        "path": "t2.txt",
+        "contains": "ok"
+      }
+    ]
+  },
+  {
+    "id": "t3",
+    "prompt": "TASK-t3: create t3.txt containing ok",
+    "checks": [
+      {
+        "path": "t3.txt",
+        "contains": "ok"
+      }
+    ]
+  },
+  {
+    "id": "t4",
+    "prompt": "TASK-t4: create t4.txt containing ok",
+    "checks": [
+      {
+        "path": "t4.txt",
+        "contains": "ok"
+      }
+    ]
+  },
+  {
+    "id": "t5",
+    "prompt": "TASK-t5: create t5.txt containing ok",
+    "checks": [
+      {
+        "path": "t5.txt",
+        "contains": "ok"
+      }
+    ]
+  },
+  {
+    "id": "t6",
+    "prompt": "TASK-t6: create t6.txt containing ok",
+    "checks": [
+      {
+        "path": "t6.txt",
+        "contains": "ok"
+      }
+    ]
+  }
+]
