@@ -454,7 +454,11 @@ test "session multi-turn resume integration" {
     defer ag.deinit(alloc);
     const client = model.ChatClient.init(alloc, io, "https://api.deepseek.com/chat/completions", "deepseek-chat", "");
 
-    const path = "/tmp/zharness_resume_integration.json";
+    // Unique per process and deleted up front: a fixed /tmp path leaked state
+    // across Debug and ReleaseSafe runs on the same CI worker.
+    const path = try std.fmt.allocPrint(alloc, "/tmp/zharness_resume_integration_{d}.json", .{std.c.getpid()});
+    defer alloc.free(path);
+    std.Io.Dir.deleteFile(.cwd(), io, path) catch {};
     defer std.Io.Dir.deleteFile(.cwd(), io, path) catch {};
 
     // Helper that simulates a turn: resume (load+seed) if a session exists,
