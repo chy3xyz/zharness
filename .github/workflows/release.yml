@@ -3,6 +3,13 @@ name: Release
 on:
   push:
     tags: ['v*']
+  # Retriable path when the hosted runner cancels a queued tag job:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to publish (e.g. v0.2.1)'
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -16,6 +23,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: zharness
+          ref: ${{ inputs.tag || github.ref_name }}
 
       - name: Checkout zcordis (sibling path dependency)
         uses: actions/checkout@v4
@@ -37,7 +45,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" zig-out/dist/* \
-            --title "${GITHUB_REF_NAME}" \
-            --notes "zharness ${GITHUB_REF_NAME}" \
+          TAG="${{ inputs.tag || github.ref_name }}"
+          gh release create "$TAG" zig-out/dist/* \
+            --title "$TAG" \
+            --notes "zharness $TAG" \
             --verify-tag
