@@ -11,7 +11,6 @@
       "mode": "baseline",
       "ok": false,
       "exit": 0,
-      "seconds": 0.12,
       "details": [
         "missing t1.txt"
       ],
@@ -22,7 +21,6 @@
       "mode": "baseline",
       "ok": false,
       "exit": 0,
-      "seconds": 0.1,
       "details": [
         "missing t2.txt"
       ],
@@ -33,7 +31,6 @@
       "mode": "baseline",
       "ok": false,
       "exit": 0,
-      "seconds": 0.1,
       "details": [
         "missing t3.txt"
       ],
@@ -44,7 +41,6 @@
       "mode": "baseline",
       "ok": false,
       "exit": 0,
-      "seconds": 0.11,
       "details": [
         "missing t4.txt"
       ],
@@ -55,7 +51,6 @@
       "mode": "baseline",
       "ok": false,
       "exit": 0,
-      "seconds": 0.08,
       "details": [
         "missing t5.txt"
       ],
@@ -66,7 +61,6 @@
       "mode": "baseline",
       "ok": false,
       "exit": 0,
-      "seconds": 0.09,
       "details": [
         "missing t6.txt"
       ],
@@ -77,7 +71,6 @@
       "mode": "rsi",
       "ok": true,
       "exit": 0,
-      "seconds": 0.29,
       "details": [],
       "tail": []
     },
@@ -86,7 +79,6 @@
       "mode": "rsi",
       "ok": true,
       "exit": 0,
-      "seconds": 0.28,
       "details": [],
       "tail": []
     },
@@ -95,7 +87,6 @@
       "mode": "rsi",
       "ok": true,
       "exit": 0,
-      "seconds": 0.27,
       "details": [],
       "tail": []
     },
@@ -104,7 +95,6 @@
       "mode": "rsi",
       "ok": true,
       "exit": 0,
-      "seconds": 0.27,
       "details": [],
       "tail": []
     },
@@ -113,7 +103,6 @@
       "mode": "rsi",
       "ok": true,
       "exit": 0,
-      "seconds": 0.26,
       "details": [],
       "tail": []
     },
@@ -122,7 +111,6 @@
       "mode": "rsi",
       "ok": true,
       "exit": 0,
-      "seconds": 0.26,
       "details": [],
       "tail": []
     },
@@ -131,7 +119,6 @@
       "mode": "rsi_instruction",
       "ok": true,
       "exit": 0,
-      "seconds": 0.26,
       "details": [],
       "tail": []
     },
@@ -140,7 +127,6 @@
       "mode": "rsi_instruction",
       "ok": true,
       "exit": 0,
-      "seconds": 0.27,
       "details": [],
       "tail": []
     },
@@ -149,7 +135,6 @@
       "mode": "rsi_instruction",
       "ok": true,
       "exit": 0,
-      "seconds": 0.27,
       "details": [],
       "tail": []
     },
@@ -158,7 +143,6 @@
       "mode": "rsi_instruction",
       "ok": true,
       "exit": 0,
-      "seconds": 0.27,
       "details": [],
       "tail": []
     },
@@ -167,7 +151,6 @@
       "mode": "rsi_instruction",
       "ok": true,
       "exit": 0,
-      "seconds": 0.28,
       "details": [],
       "tail": []
     },
@@ -176,7 +159,6 @@
       "mode": "rsi_instruction",
       "ok": true,
       "exit": 0,
-      "seconds": 0.27,
       "details": [],
       "tail": []
     },
@@ -185,7 +167,6 @@
       "mode": "rsi_no_judge",
       "ok": false,
       "exit": 0,
-      "seconds": 0.27,
       "details": [
         "missing t1.txt"
       ],
@@ -196,7 +177,6 @@
       "mode": "rsi_no_judge",
       "ok": false,
       "exit": 0,
-      "seconds": 0.28,
       "details": [
         "missing t2.txt"
       ],
@@ -207,7 +187,6 @@
       "mode": "rsi_no_judge",
       "ok": false,
       "exit": 0,
-      "seconds": 0.29,
       "details": [
         "missing t3.txt"
       ],
@@ -218,7 +197,6 @@
       "mode": "rsi_no_judge",
       "ok": false,
       "exit": 0,
-      "seconds": 0.29,
       "details": [
         "missing t4.txt"
       ],
@@ -229,7 +207,6 @@
       "mode": "rsi_no_judge",
       "ok": false,
       "exit": 0,
-      "seconds": 0.28,
       "details": [
         "missing t5.txt"
       ],
@@ -240,7 +217,6 @@
       "mode": "rsi_no_judge",
       "ok": false,
       "exit": 0,
-      "seconds": 0.29,
       "details": [
         "missing t6.txt"
       ],

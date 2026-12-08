@@ -47,4 +47,6 @@ zig fmt src/ test examples/ build.zig      # MUST run before committing Zig chan
 `.github/workflows/ci.yml` runs the full test suite on macOS and Linux (Debug +
 ReleaseSafe) with Zig 0.17.0, checking out `zcordis` as a sibling so the
 `../zcordis` path dependency resolves. The macOS job also cross-compiles for
-`x86_64-linux-musl` and `aarch64-linux-musl` and both jobs smoke `zig build bench`.
+`x86_64-linux-musl` and `aarch64-linux-musl` and both jobs smoke `zig build bench`. Both jobs also
+run the offline RSI experiment gate (`python3 experiments/rsi/run.py --expect
+...`), which pins propose -> probe -> judge -> apply.

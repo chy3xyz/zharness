@@ -108,7 +108,10 @@ def run_task(zh, mode, task, workroot, port, timeout):
 
 
 def write_report(results, modes, out_json, out_md):
-    out_json.write_text(json.dumps({"modes": modes, "results": results}, indent=2) + "\n")
+    # Drop per-run timings: the committed snapshot should only change when
+    # outcomes do.
+    stable = [{k: v for k, v in r.items() if k != "seconds"} for r in results]
+    out_json.write_text(json.dumps({"modes": modes, "results": stable}, indent=2) + "\n")
     by_mode = {}
     for mode in modes:
         rows = [r for r in results if r["mode"] == mode]
@@ -149,6 +152,8 @@ def main():
     parser.add_argument("--model", default="mock")
     parser.add_argument("--real", action="store_true",
                         help="run against a live provider instead of the mock")
+    parser.add_argument("--expect", default="",
+                        help="mode=passed[:total],...; exit 1 on mismatch")
     args = parser.parse_args()
 
     global REAL, REAL_PROVIDER, REAL_MODEL
@@ -186,6 +191,22 @@ def main():
         rows = [r for r in results if r["mode"] == mode]
         print("%-16s %d/%d" % (mode, sum(1 for r in rows if r["ok"]), len(rows)))
     print("\nwrote", args.out, "and", args.md)
+
+    if args.expect:
+        bad = []
+        for spec in args.expect.split(","):
+            mode, _, want = spec.partition("=")
+            if not want:
+                raise SystemExit("bad --expect entry: " + spec)
+            passed_want, _, total_want = want.partition(":")
+            rows = [r for r in results if r["mode"] == mode]
+            passed = sum(1 for r in rows if r["ok"])
+            if str(passed) != passed_want or (total_want and str(len(rows)) != total_want):
+                bad.append("%s: got %d/%d want %s" % (mode, passed, len(rows), want))
+        if bad:
+            print("RSI expectation failed: " + "; ".join(bad))
+            raise SystemExit(1)
+        print("RSI expectation held.")
 
 
 if __name__ == "__main__":

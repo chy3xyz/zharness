@@ -52,6 +52,12 @@ jobs:
         working-directory: zharness
         run: zig build bench
 
+      # Offline mock experiment (~15s): pins the RSI contract
+      # propose -> probe -> judge -> apply, including the judge veto.
+      - name: RSI experiment (mock gate)
+        working-directory: zharness
+        run: python3 experiments/rsi/run.py --expect "baseline=0:6,rsi=6:6,rsi_instruction=6:6,rsi_no_judge=0:6"
+
       # Cross-compilation guard: the Linux binary must at least link.
       - name: Cross-compile Linux (musl)
         working-directory: zharness
@@ -100,3 +106,9 @@ jobs:
       - name: Bench (smoke)
         working-directory: zharness
         run: zig build bench
+
+      # Offline mock experiment (~15s): pins the RSI contract
+      # propose -> probe -> judge -> apply, including the judge veto.
+      - name: RSI experiment (mock gate)
+        working-directory: zharness
+        run: python3 experiments/rsi/run.py --expect "baseline=0:6,rsi=6:6,rsi_instruction=6:6,rsi_no_judge=0:6"

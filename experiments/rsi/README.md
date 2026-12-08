@@ -35,6 +35,11 @@ Writes `report.json` and `report.md`. Modes:
 Snapshot (mock): `baseline 0/6`, `rsi 6/6`, `rsi_instruction 6/6`,
 `rsi_no_judge 0/6`.
 
+## Regression gate
+
+`run.py --expect "baseline=0:6,rsi=6:6,rsi_instruction=6:6,rsi_no_judge=0:6"`
+exits non-zero when the matrix drifts; CI runs exactly that.
+
 ## Real provider
 
 ```bash
