@@ -110,6 +110,9 @@ pub const RpcCode = enum {
     /// agentPreset.select on a session whose first turn already ran —
     /// upstream `agent-preset-locked`.
     agent_preset_locked,
+    /// llm.discoverModels refused (no endpoint probe on this host) —
+    /// upstream `llm/model-discovery-rejected`.
+    model_discovery_rejected,
 
     pub fn asStr(self: RpcCode) []const u8 {
         return switch (self) {
@@ -128,6 +131,7 @@ pub const RpcCode = enum {
             .model_unavailable => "model-unavailable",
             .agent_preset_not_found => "agent-preset-not-found",
             .agent_preset_locked => "agent-preset-locked",
+            .model_discovery_rejected => "llm/model-discovery-rejected",
         };
     }
 };
@@ -2572,6 +2576,7 @@ pub fn dispatch(
     // llm domain (provider directory for the Models join; discovery is a
     // pi-ai/custom-route feature zharness does not offer)
     if (std.mem.eql(u8, m, "llm.providers")) return run(alloc, env, hLlmProviders(deps, alloc, env.rpc_id, p));
+    if (std.mem.eql(u8, m, "llm.discoverModels")) return run(alloc, env, models_rpc.handleLlmDiscoverModels(deps, alloc, env.rpc_id, p));
 
     // plugin inventory (Plugins-settings inventory tab; upstream wire method
     // keeps its slash form — the typert gateway composes namespace/method)

@@ -56,6 +56,11 @@ const ollama_seeds = [_]Seed{
 const openai_compat_seeds = [_]Seed{
     .{ .id = "gpt-4o-mini", .name = "GPT-4o mini" },
 };
+const deepseek_seeds = [_]Seed{
+    .{ .id = "deepseek-chat", .name = "DeepSeek Chat" },
+    .{ .id = "deepseek-reasoner", .name = "DeepSeek Reasoner" },
+    .{ .id = "deepseek-v4-flash", .name = "DeepSeek V4 Flash" },
+};
 
 fn appendSeed(alloc: std.mem.Allocator, out: *std.ArrayList(u8), s: Seed, first: *bool) !void {
     if (!first.*) try out.append(alloc, ',');
@@ -409,4 +414,83 @@ pub fn handleLlmProviders(deps: *const router.ApiProxyDeps, alloc: std.mem.Alloc
     }
     try value.appendSlice(alloc, "]}");
     return router.okValue(alloc, rpc_id, value.items);
+}
+
+fn seedsFor(provider: []const u8) ?[]const Seed {
+    if (std.mem.eql(u8, provider, "deepseek")) return &deepseek_seeds;
+    if (std.mem.eql(u8, provider, "anthropic")) return &anthropic_seeds;
+    if (std.mem.eql(u8, provider, "ollama")) return &ollama_seeds;
+    if (std.mem.eql(u8, provider, "openai-compat")) return &openai_compat_seeds;
+    return null;
+}
+
+/// Build the `LlmDiscoveredModel[]` value for one provider: the active model
+/// first, then the static seeds (deduped by id).
+fn discoveryRows(alloc: std.mem.Allocator, provider: []const u8, current_model: ?[]const u8) ![]u8 {
+    const seeds = seedsFor(provider) orelse return error.UnknownProvider;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.append(alloc, '[');
+    var first = true;
+
+    var seen = std.StringHashMap(void).init(alloc);
+    defer seen.deinit();
+    if (current_model) |m| {
+        if (m.len > 0 and !seen.contains(m)) {
+            try seen.put(m, {});
+            try appendSeed(alloc, &out, .{ .id = m, .name = m }, &first);
+        }
+    }
+    for (seeds) |s| {
+        if (seen.contains(s.id)) continue;
+        try seen.put(s.id, {});
+        try appendSeed(alloc, &out, s, &first);
+    }
+    try out.append(alloc, ']');
+    return out.toOwnedSlice(alloc);
+}
+
+/// llm.discoverModels: static provider catalog. `request.provider` (falling
+/// back to the host's active provider) selects the family; a baseURL with no
+/// provider is refused because this host never phones an endpoint.
+pub fn handleLlmDiscoverModels(deps: *const router.ApiProxyDeps, alloc: std.mem.Allocator, rpc_id: []const u8, payload: []const u8) !router.UnaryResponse {
+    var provider: []const u8 = deps.provider orelse "deepseek";
+    var owned: ?[]const u8 = null;
+    defer if (owned) |p| alloc.free(p);
+
+    // dispatch() already descends into `payload.request`, so `payload` is the
+    // LlmModelDiscoveryRequest itself ({provider?, baseURL?, api?, apiKey?}).
+    if (jsonx.getRaw(payload, "provider")) |raw| {
+        if (jsonx.isString(raw)) {
+            if (jsonx.decodeString(alloc, raw[1 .. raw.len - 1])) |p| {
+                owned = p;
+                provider = p;
+            } else |_| {}
+        }
+    } else if (jsonx.getRaw(payload, "baseURL")) |raw| {
+        if (jsonx.isString(raw) and raw.len > 2) {
+            return router.errValue(alloc, rpc_id, .model_discovery_rejected, "endpoint model discovery is not supported on this host; configure models statically", "{}");
+        }
+    }
+
+    if (seedsFor(provider) == null) {
+        return router.errValue(alloc, rpc_id, .model_discovery_rejected, "unknown provider route", "{}");
+    }
+    // The host's active model only belongs to the family it runs on.
+    const active_model: ?[]const u8 = if (deps.provider == null or std.mem.eql(u8, deps.provider.?, provider)) deps.model else null;
+    const value = discoveryRows(alloc, provider, active_model) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        else => return router.errValue(alloc, rpc_id, .model_discovery_rejected, "unknown provider route", "{}"),
+    };
+    defer alloc.free(value);
+    return router.okValue(alloc, rpc_id, value);
+}
+
+test "llm.discoverModels lists the provider catalog with the active model first" {
+    const alloc = std.testing.allocator;
+    const rows = try discoveryRows(alloc, "anthropic", "claude-sonnet-4-20250514");
+    defer alloc.free(rows);
+    try std.testing.expect(std.mem.startsWith(u8, rows, "[{\"id\":\"claude-sonnet-4-20250514\""));
+    try std.testing.expect(std.mem.indexOf(u8, rows, "\"claude-opus-4-20250514\"") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rows, "{\"id\":\"claude-sonnet-4-20250514\""));
 }

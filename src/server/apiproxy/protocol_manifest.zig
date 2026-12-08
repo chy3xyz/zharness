@@ -44,6 +44,7 @@ pub const dispatched = [_]Method{
     .{ .name = "dynamicCordisRunner.syncInspectManifest" },
     .{ .name = "host.describe" },
     .{ .name = "host.openPath", .status = .partial, .note = "requires the openPath callback" },
+    .{ .name = "llm.discoverModels", .status = .partial, .note = "static profile catalog; no endpoint probe" },
     .{ .name = "llm.listConfigurableProviders" },
     .{ .name = "llm.listProviders" },
     .{ .name = "llm.providers" },
@@ -92,7 +93,6 @@ pub const dispatched = [_]Method{
 pub const absent = [_][]const u8{
     "host.listDirectory",
     "host.createDirectory",
-    "llm.discoverModels",
 };
 
 /// Namespaces dispatched by prefix (no single literal).

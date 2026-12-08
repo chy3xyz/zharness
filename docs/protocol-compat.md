@@ -46,6 +46,7 @@ zig build test -Dtest-filter="protocol manifest"
 | `dynamicCordisRunner.syncInspectManifest` | implemented |  |
 | `host.describe` | implemented |  |
 | `host.openPath` | partial | requires the openPath callback |
+| `llm.discoverModels` | partial | static profile catalog; no endpoint probe |
 | `llm.listConfigurableProviders` | implemented |  |
 | `llm.listProviders` | implemented |  |
 | `llm.providers` | implemented |  |
@@ -98,7 +99,6 @@ zig build test -Dtest-filter="protocol manifest"
 |---|---|
 | `host.listDirectory` | one synthesized workspace; no directory browsing |
 | `host.createDirectory` | same |
-| `llm.discoverModels` | providers are configured statically |
 
 ## Known deviations from upstream
 
