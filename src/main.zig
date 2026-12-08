@@ -3726,7 +3726,7 @@ pub fn main(init: std.process.Init) !void {
     const sub = args[1];
 
     if (std.mem.eql(u8, sub, "--version") or std.mem.eql(u8, sub, "-V")) {
-        std.debug.print("zharness {s}\n", .{version_mod.version});
+        std.debug.print("{s}\n", .{version_mod.summary});
         return;
     }
 

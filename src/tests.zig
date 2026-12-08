@@ -34,6 +34,7 @@ const preset_tools = @import("dynamic/preset_tools.zig");
 // Swarm wave-2 modules (A/B/C/D/E/F/G) — pulled in via comptime so their
 // inline test blocks join `zig build test` even where nothing references them.
 comptime {
+    _ = @import("version.zig");
     _ = @import("model/provider.zig");
     _ = @import("model/anthropic.zig");
     _ = @import("model/ollama.zig");
