@@ -9,3 +9,5 @@ _ref/
 .pnpm-store/
 zh_u.log
 experiments/rsi/.work/
+.env
+.env.*
