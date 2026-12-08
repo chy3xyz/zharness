@@ -107,7 +107,7 @@ def run_task(zh, mode, task, workroot, port, timeout):
     }
 
 
-def write_report(results, modes, out_json, out_md):
+def write_report(results, modes, out_json, out_md, real=False):
     # Drop per-run timings: the committed snapshot should only change when
     # outcomes do.
     stable = [{k: v for k, v in r.items() if k != "seconds"} for r in results]
@@ -117,10 +117,19 @@ def write_report(results, modes, out_json, out_md):
         rows = [r for r in results if r["mode"] == mode]
         passed = sum(1 for r in rows if r["ok"])
         by_mode[mode] = (passed, len(rows))
-    lines = ["# RSI experiment report", "",
-             "Fixed task set, scripted transport. The mock applies the proposed",
-             "patch only when the judge keeps it, so this measures the RSI",
-             "pipeline (propose -> probe -> judge -> apply), not model uplift.", "",
+    lines = ["# RSI experiment report", ""]
+    if real:
+        lines += [
+            "Live-provider transport (`--real`): the model itself proposes,",
+            "probes and judges; the arms are baseline vs. RSI.", "",
+        ]
+    else:
+        lines += [
+            "Fixed task set, scripted transport. The mock applies the proposed",
+            "patch only when the judge keeps it, so this measures the RSI",
+            "pipeline (propose -> probe -> judge -> apply), not model uplift.", "",
+        ]
+    lines += [
              "| Mode | Passed | Total | Rate |", "|---|---:|---:|---:|"]
     for mode in modes:
         passed, total = by_mode[mode]
@@ -185,7 +194,7 @@ def main():
                 except subprocess.TimeoutExpired:
                     mock.kill()
 
-    write_report(results, modes, Path(args.out), Path(args.md))
+    write_report(results, modes, Path(args.out), Path(args.md), real=args.real)
     print()
     for mode in modes:
         rows = [r for r in results if r["mode"] == mode]

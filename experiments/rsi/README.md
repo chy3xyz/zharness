@@ -47,8 +47,17 @@ ZHARNESS_API_KEY=... python3 experiments/rsi/run.py --real \
   --provider deepseek --model <model>
 ```
 
+The harness does not read `.env`; export the key first, e.g.
+`set -a; . ./.env; set +a; export ZHARNESS_API_KEY="$DEEPSEEK_KEY"`.
+
 The tasks are trivial, so a live model is expected to pass the baseline too;
 swap in a harder task set to measure real uplift.
+
+Snapshot (2026-12-08, `deepseek-v4-flash`, six tasks): baseline 6/6, rsi 6/6.
+The RSI arm kept a winning `append_instruction` patch (`meta.jsonl` outcome
+`win`), so propose -> probe -> judge -> apply works against a live model, but
+the tasks are too easy to separate the arms. RSI cost ~2.5-3x wall time per
+task. See `report.real.md`.
 
 ## Files
 
